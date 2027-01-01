@@ -15,7 +15,7 @@ import sys
 from duoloop import LoopError, private_context
 from job_runner import atomic_json, source_digest, now
 from queue_runner import (MANIFEST, MAX_MANIFEST, STOP, choose, decode,
-                          private_dir, safe_read, used_jobs, validate)
+                          private_dir, safe_read, used_jobs, validate, job_max_calls)
 
 ARM = "schedule.json"
 HEARTBEAT = "SCHEDULER_STATUS.json"
@@ -32,7 +32,7 @@ def prepare_jobs(project, jobs):
         raise LoopError("One to three explicit jobs required.")
     manifest = []
     for j in jobs:
-        if not isinstance(j, dict) or set(j) not in ({"id", "task", "context", "planner"}, {"id", "task", "context", "planner", "kind"}):
+        if not isinstance(j, dict) or set(j) not in ({"id", "task", "context", "planner"}, {"id", "task", "context", "planner", "kind"}, {"id", "task", "context", "planner", "kind", "rounds"}):
             raise LoopError("Unexpected job fields.")
         if not isinstance(j["context"], list) or not 1 <= len(j["context"]) <= 8 or not all(isinstance(s, str) for s in j["context"]):
             raise LoopError("Explicit source files required.")
@@ -52,6 +52,8 @@ def batch_prepare(root, project, jobs, cap=2):
     manifest = prepare_jobs(project, jobs)
     data = validate({"version": 1, "enabled": False, "project": str(project),
                      "daily_call_budget": cap, "jobs": manifest})
+    if sum(job_max_calls(j) for j in data["jobs"]) > 6:
+        raise LoopError("Pilot batch may reserve at most six calls.")
     root = private_dir(root, create=True)
     raw = json.dumps(data, ensure_ascii=False, indent=2).encode()+b"\n"
     if len(raw) > MAX_MANIFEST:
@@ -87,6 +89,8 @@ def extend_batch(root, jobs, cap):
     data["jobs"].extend(new)
     data["daily_call_budget"] = cap
     data = validate(data)
+    if sum(job_max_calls(j) for j in data["jobs"]) > 6:
+        raise LoopError("Pilot batch may reserve at most six calls.")
     atomic_json(root / MANIFEST, data)
     return {"status": "EXTENDED_DISABLED", "new_jobs": len(new), "previous_jobs_preserved": len(history), "model_calls_started": 0}
 
@@ -120,10 +124,12 @@ def arm(root, hours=24, get_answer=None, interactive=None):
             or any(v.get("status") not in ("REVIEWED", "CANDIDATE_STAGED") for v in history.values())
             or any(j["approved"] for j in data["jobs"] if j["id"] in pending)):
         raise LoopError("Only disabled, unapproved pending jobs can be armed.")
+    if sum(job_max_calls(j) for j in data["jobs"]) > 6:
+        raise LoopError("Pilot batch may reserve at most six calls.")
     check_snapshots(data, pending)
     approval = "ARM " + digest(raw + str(hours).encode())[:12]
     print(json.dumps({"mode": "read-only plans or private candidate staging only; no project writes or execution", "expires_in_hours": hours,
-                      "max_new_calls": 2*len(pending), "prior_calls_reserved": sum(v["reservation"] for v in history.values()), "daily_call_budget": data["daily_call_budget"],
+                      "max_new_calls": sum(job_max_calls(j) for j in data["jobs"] if j["id"] in pending), "prior_calls_reserved": sum(v["reservation"] for v in history.values()), "daily_call_budget": data["daily_call_budget"],
                       "project": data["project"], "jobs": [j for j in data["jobs"] if j["id"] in pending]}, indent=2))
     if (get_answer or input)(f"Type {approval} to authorize this bounded batch, or Enter to cancel: ") != approval:
         return {"status": "CANCELLED", "model_calls_started": 0}
@@ -138,7 +144,7 @@ def arm(root, hours=24, get_answer=None, interactive=None):
     # The arm record pins the exact approved bytes; a subsequent edit cannot
     # silently authorize another task. A missing record blocks scheduled ticks.
     atomic_json(root / ARM, {"version": 1, "manifest_sha256": digest(safe_read(root / MANIFEST, MAX_MANIFEST)),
-                             "expires_at": expiry.isoformat(), "max_calls": 2*len(data["jobs"])})
+                             "expires_at": expiry.isoformat(), "max_calls": sum(job_max_calls(j) for j in data["jobs"])})
     return {"status": "ARMED", "jobs": len(data["jobs"]), "expires_at": expiry.isoformat(), "model_calls_started": 0}
 
 
@@ -173,7 +179,7 @@ def tick(root, runner=None):
             raise LoopError("Approved batch changed.")
         data = validate(decode(raw))
         if (not data["enabled"] or not 1 <= len(data["jobs"]) <= MAX_BATCH or not all(j["approved"] for j in data["jobs"])
-                or arm_data["max_calls"] != 2*len(data["jobs"])):
+                or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > 6):
             raise LoopError("Invalid armed batch.")
         history = used_jobs(root)
         if any(v.get("status") in ("FAILED", "INTERRUPTED", "BLOCKED", "ROUND_LIMIT") for v in history.values()):
@@ -185,9 +191,11 @@ def tick(root, runner=None):
             return result("BATCH_COMPLETE")
         reserve = sum(v["reservation"] for v in history.values() if v["day"] == now()[:10])
         total = sum(v["reservation"] for v in history.values())
-        if total + 2 > arm_data["max_calls"]:
+        next_job = next(j for j in data["jobs"] if j["id"] not in history)
+        reservation = job_max_calls(next_job)
+        if total + reservation > arm_data["max_calls"]:
             raise LoopError("Batch call reservation exhausted.")
-        if reserve + 2 > data["daily_call_budget"]:
+        if reserve + reservation > data["daily_call_budget"]:
             return result("WAIT_DAILY_BUDGET")
         # choose() binds its own selected snapshot and ledger lock. Pass an
         # outer guard to ensure that the scheduled authorization remains valid.
@@ -212,6 +220,13 @@ def tick_with_heartbeat(root, runner=None):
     value = tick(root, runner=runner)
     # Redacted scheduler heartbeat. No task, code, paths, or provider output.
     atomic_json(root / HEARTBEAT, dict(value, checked_at=now()))
+    # Optional one-way projection; failures never trigger a model retry.
+    from status_mirror import CONFIG, mirror
+    if os.path.lexists(root / CONFIG):
+        try:
+            mirror(root)
+        except (LoopError, OSError, ValueError, TypeError, KeyError):
+            print("Status projection stopped; private execution ledger remains current.", file=sys.stderr)
     return value
 
 

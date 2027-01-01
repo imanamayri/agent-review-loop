@@ -11,6 +11,7 @@ from queue_runner import MANIFEST, STOP, STATE, prepare, choose, authorize
 from scheduler import ARM, HEARTBEAT, arm, batch_prepare, extend_batch, tick, tick_with_heartbeat, plist
 from job_runner import LEDGER
 from staging import syntax_check_node
+from structured_patch import compile_edits
 
 
 class SchedulerTest(unittest.TestCase):
@@ -38,10 +39,11 @@ class SchedulerTest(unittest.TestCase):
         self.jobs = [dict(self.jobs[0], kind="patch")]
         self.prepare(2)
         self.authorize()
-        patch = "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-def one(): return 1\n+def one(): return 2\n"
+        edits = json.dumps({"edits":[{"path":"one.py","old":"return 1","new":"return 2"}]})
+        patch = compile_edits([{"path":"one.py","text":"def one(): return 1\n"}], edits)
         def mock(agent, prompt, schema):
             if schema is PROPOSAL_SCHEMA:
-                return {"proposal": patch}
+                return {"proposal": edits}
             return {"verdict": "APPROVED", "findings": []}
         result = tick(self.queue, mock)
         self.assertEqual(result["status"], "CANDIDATE_STAGED")
@@ -61,7 +63,7 @@ class SchedulerTest(unittest.TestCase):
         self.jobs = [dict(self.jobs[0], kind="patch")]
         self.prepare(2)
         self.authorize()
-        patch = "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-x\n+y\n"
+        patch = json.dumps({"edits":[{"path":"other.py","old":"x","new":"y"}]})
         def mock(agent, prompt, schema):
             return {"proposal": patch} if schema is PROPOSAL_SCHEMA else {"verdict": "APPROVED", "findings": []}
         self.assertEqual(tick(self.queue, mock)["status"], "STOPPED_INSPECT_LEDGER")
@@ -109,6 +111,37 @@ class SchedulerTest(unittest.TestCase):
         self.assertTrue(check["passed"])
         with self.assertRaises(LoopError):
             syntax_check_node("candidate.ts", "const x: number = ;")
+
+    def test_two_round_patch_approved_reservation_and_revision(self):
+        self.jobs = [dict(self.jobs[0], kind="patch", rounds=2)]
+        self.prepare(4)
+        self.authorize()
+        calls=[]
+        def mock(agent,prompt,schema):
+            calls.append(agent)
+            if schema is PROPOSAL_SCHEMA:
+                return {"proposal":json.dumps({"edits":[{"path":"one.py","old":"return 1","new":"return 2" if len(calls)==1 else "return 3"}]})}
+            if len(calls)==2:
+                return {"verdict":"REVISE","findings":["Use 3."]}
+            return {"verdict":"APPROVED","findings":[]}
+        result=tick(self.queue,mock)
+        self.assertEqual(result["status"],"CANDIDATE_STAGED")
+        self.assertEqual(result["model_calls_started"],4)
+        self.assertEqual(calls,["codex","claude","codex","claude"])
+        rec=json.loads((self.queue/STATE/LEDGER).read_text())["jobs"]["job-0"]
+        self.assertEqual(rec["reservation"],4)
+        self.assertEqual((self.queue/STATE/"job-0.candidate"/"files/one.py").read_text(),"def one(): return 3\n")
+        self.assertEqual(tick(self.queue,self.fail)["status"],"BATCH_COMPLETE")
+
+    def test_two_round_patch_rejects_insufficient_cap(self):
+        self.jobs = [dict(self.jobs[0], kind="patch", rounds=2)]
+        with self.assertRaises(LoopError):
+            self.prepare(2)
+
+    def test_batch_total_over_six_rejected(self):
+        self.jobs = [dict(j, kind="patch", rounds=2) for j in self.jobs]
+        with self.assertRaises(LoopError):
+            self.prepare(6)
 
     def test_not_armed_no_calls(self):
         self.prepare()

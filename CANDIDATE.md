@@ -47,3 +47,24 @@ subscriptions with paid overage disabled. Stop if a provider rejects the call.
 A fresh, user-approved, bounded job must be deliberately added; arbitrary
 remote ingestion is not enabled. The existing macOS launch-agent probe can
 invoke `tick` with that approved private queue and remove itself afterwards.
+
+## Deterministic diff and bounded revision
+
+After the first real timed pilot, the reviewer rejected a handwritten diff
+due to incorrect hunk counts, ambiguous global ordering, a contradictory
+comment and an undefined-city edge case. The new structured candidate path
+requests exact unique original-text anchors and replacement strings, never
+handwritten diff headers. Local code rejects duplicates, overlap, unselected
+files, invalid JSON and unsafe input, computes Git blob IDs and hunk counts,
+and forwards only the exact deterministic diff to the independent reviewer.
+No model text is executed.
+
+A patch job may explicitly declare `"rounds": 2` at preparation. The owner
+sees and authorizes up to four calls; the ledger reserves all four before
+starting, even if the first review approves. Only a genuine REVISE verdict
+can lead to the second bounded round, against the same original snapshot.
+Aborted/invalid model output, BLOCKED, source changes and the stop marker
+stop the job, not trigger retries. Total pilot reservations remain at most
+six and the daily reservation cap remains enforced. Plan jobs are still
+one round. The existing rejected/live queue remains stopped and intact;
+do not clear its history or create another queue to evade a prior limit.

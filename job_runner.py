@@ -185,8 +185,8 @@ class Ledger:
 def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
     if not args.task.strip() or len(args.task.encode()) > 4000 or SENSITIVE_TEXT.search(args.task):
         raise LoopError("Task is empty, oversized, or may contain credentials.")
-    if getattr(args, "stage_candidate", False) and (args.kind != "patch" or not args.live or args.rounds != 1):
-        raise LoopError("Candidate staging requires an explicitly scoped one-round patch job.")
+    if getattr(args, "stage_candidate", False) and (args.kind != "patch" or not args.live or args.rounds not in (1, 2)):
+        raise LoopError("Candidate staging requires an explicitly scoped one- or two-round patch job.")
     if args.demo and args.context:
         raise LoopError("Demo does not read a project context.")
     project = Path(args.project).expanduser()
@@ -218,7 +218,11 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
             ledger.phase(record, agent, args.live)
             return actual_runner(agent, prompt, schema)
         try:
-            result = run_loop(args.task, args.kind, context, args.rounds, logged, args.planner)
+            if getattr(args, "stage_candidate", False):
+                from structured_patch import run_structured_patch
+                result = run_structured_patch(args.task, context, args.rounds, logged, args.planner)
+            else:
+                result = run_loop(args.task, args.kind, context, args.rounds, logged, args.planner)
             if source_digest(private_context(project, args.context)) != context_hash:
                 raise LoopError("Selected context changed during review; discard stale result.")
             result["models_called"] = record["model_calls_started"]

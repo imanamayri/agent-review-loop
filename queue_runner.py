@@ -25,6 +25,11 @@ SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 TOP_KEYS = {"version", "enabled", "project", "daily_call_budget", "jobs"}
 JOB_KEYS = {"id", "approved", "task", "context", "context_sha256", "planner"}
 PATCH_KEYS = JOB_KEYS | {"kind"}
+ROUND_KEYS = PATCH_KEYS | {"rounds"}
+
+
+def job_max_calls(job):
+    return 2 * job.get("rounds", 1)
 
 
 def private_dir(path, create=False):
@@ -70,7 +75,7 @@ def validate(data):
         raise LoopError("Invalid queue schema, project path or daily budget (2–6 calls).")
     seen = set()
     for j in data["jobs"]:
-        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or not isinstance(j["id"], str)
+        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS, ROUND_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or type(j.get("rounds", 1)) is not int or j.get("rounds", 1) not in (1, 2) or (j.get("kind", "plan") != "patch" and j.get("rounds", 1) != 1) or not isinstance(j["id"], str)
                 or not JOB_ID.fullmatch(j["id"]) or j["id"] in seen
                 or type(j["approved"]) is not bool or not isinstance(j["task"], str)
                 or not j["task"].strip() or len(j["task"].encode()) > 4000
@@ -81,6 +86,8 @@ def validate(data):
                 or not SHA256.fullmatch(j["context_sha256"])
                 or j["planner"] not in ("claude", "codex")):
             raise LoopError("Invalid or duplicate queue job; no model calls started.")
+        if job_max_calls(j) > data["daily_call_budget"]:
+            raise LoopError("Job exceeds daily call budget.")
         seen.add(j["id"])
     return data
 
@@ -165,7 +172,7 @@ def choose(root, run=False, runner=None, outer_guard=None):
         raise LoopError("Context changed since approval; new snapshot required.")
     if not run:
         return {"status": "PREVIEW_READY" if data["enabled"] and job["approved"] else "PREVIEW_DISABLED_OR_UNAPPROVED",
-                "job_id": job["id"], "context_files": len(context), "max_model_calls": 2,
+                "job_id": job["id"], "context_files": len(context), "max_model_calls": job_max_calls(job),
                 "model_calls_started": 0, "project_changes": False}
     if not job["approved"]:
         return {"status": "AWAITING_APPROVAL", "model_calls_started": 0, "project_changes": False}
@@ -173,7 +180,7 @@ def choose(root, run=False, runner=None, outer_guard=None):
     args = SimpleNamespace(task=job["task"], demo=False, live=True, project=str(project),
                            context=job["context"], daily_call_budget=data["daily_call_budget"],
                            job_id=job["id"], state_dir=root / STATE, status_dir=None,
-                           kind=job.get("kind", "plan"), stage_candidate=job.get("kind") == "patch", planner=job["planner"], rounds=1, timeout=90,
+                           kind=job.get("kind", "plan"), stage_candidate=job.get("kind") == "patch", planner=job["planner"], rounds=job.get("rounds", 1), timeout=90,
                            claude_model="haiku", codex_model="gpt-6.1-terra")
     result = execute_job(args, runner=runner, expected_context_hash=job["context_sha256"], guard=guard)
     return {k: v for k, v in result.items() if k != "private_result"}
@@ -199,7 +206,7 @@ def authorize(root, get_answer=None, interactive=None):
     print(json.dumps({"job_id": job["id"], "project": data["project"],
                       "task": job["task"], "context": job["context"],
                       "context_sha256": job["context_sha256"],
-                      "max_calls": 2, "daily_call_budget": data["daily_call_budget"],
+                      "max_calls": job_max_calls(job), "daily_call_budget": data["daily_call_budget"],
                       "mode": "private candidate patch; no project writes or execution" if job.get("kind") == "patch" else "read-only review plan; no code execution or edits"}, indent=2))
     answer = (get_answer or input)(f"Type {code} to authorize this job, or Enter to cancel: ")
     if answer != code:
