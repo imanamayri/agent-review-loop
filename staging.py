@@ -81,13 +81,46 @@ def _git(scratch, args, patch_path):
     return result.stdout
 
 
-def stage_reviewed_patch(project, selected, patch, approved_sha256):
+def syntax_check_node(name, content):
+    """Fixed parser commands only; never import/evaluate candidate source."""
+    suffix = Path(name).suffix
+    check = "typescript_syntax" if suffix == ".ts" else "javascript_syntax"
+    node = shutil.which("node")
+    if not node:
+        return {"file": name, "check": check, "passed": None, "reason": "node_unavailable"}
+    env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": "C"}
+    try:
+        version = subprocess.run([node, "--version"], capture_output=True, env=env, timeout=5, check=False)
+        m = re.fullmatch(rb"v(\d+)\.\d+\.\d+\s*", version.stdout)
+        if version.returncode or not m or int(m[1]) < (24 if suffix == ".ts" else 18):
+            return {"file": name, "check": check, "passed": None, "reason": "node_version_unsupported"}
+        raw = content.encode("utf-8")
+        if suffix == ".ts":
+            script = ('import {stripTypeScriptTypes} from "node:module"; '
+                      'import {readFileSync} from "node:fs"; '
+                      'process.stdout.write(stripTypeScriptTypes(readFileSync(0,"utf8")));')
+            proc = subprocess.run([node, "--input-type=module", "-e", script], input=raw,
+                                  capture_output=True, env=env, timeout=10, check=False)
+            if proc.returncode or len(proc.stdout) > MAX_OUTPUT or len(proc.stderr) > MAX_OUTPUT:
+                raise LoopError("Candidate TypeScript syntax parser rejected the source.")
+            raw = proc.stdout
+        proc = subprocess.run([node, "--input-type=module", "--check"], input=raw,
+                              capture_output=True, env=env, timeout=10, check=False)
+        if proc.returncode or len(proc.stdout) > MAX_OUTPUT or len(proc.stderr) > MAX_OUTPUT:
+            raise LoopError("Candidate JavaScript syntax parser rejected the source.")
+    except subprocess.TimeoutExpired as e:
+        raise LoopError("Candidate syntax check timed out.") from e
+    return {"file": name, "check": check, "passed": True}
+
+
+def stage_reviewed_patch(project, selected, patch, approved_sha256, *, candidate_dir=None):
     """Stage an exact approved diff in scratch; never write the project.
 
-    This prototype requires callers to establish actual human approval before
-    invoking it. No arbitrary subprocess or project test execution is enabled.
+    Without candidate_dir, callers establish exact-diff approval. With
+    candidate_dir, a preapproved scope allows a private candidate artifact only;
+    the digest binds reviewer bytes, not human signoff. No project execution.
     """
-    if not isinstance(patch, str) or not patch or "\x00" in patch:
+    if not isinstance(patch, str) or not patch or any(ord(c) < 32 and c not in "\n\t" for c in patch):
         raise LoopError("Patch must be nonempty text.")
     encoded = patch.encode("utf-8")
     if len(encoded) > MAX_PATCH or SENSITIVE_TEXT.search(patch):
@@ -167,16 +200,43 @@ def stage_reviewed_patch(project, selected, patch, approved_sha256):
                 except SyntaxError as e:
                     raise LoopError("Staged Python failed syntax check.") from e
                 checks.append({"file": name, "check": "python_syntax", "passed": True})
+            elif name in changed and candidate_dir is not None and Path(name).suffix in (".mjs", ".ts"):
+                checks.append(syntax_check_node(name, after[name]))
         # Re-read original selected files; concurrent user edits fail closed.
         if original != {i["path"]: i["text"] for i in private_context(Path(project), selected)}:
             raise LoopError("Original project changed during staging; stop.")
+        if candidate_dir is not None:
+            # This destination is supplied by the trusted local job runner, not
+            # by the model. Never overwrite an earlier candidate or export into
+            # the input project. The parent must already be a private directory.
+            destination = Path(candidate_dir)
+            parent = destination.parent.resolve(strict=True)
+            pstat = parent.stat()
+            source = Path(project).resolve(strict=True)
+            if (destination.parent.is_symlink() or pstat.st_uid != os.getuid()
+                    or stat.S_IMODE(pstat.st_mode) & 0o077
+                    or parent == source or source in parent.parents or parent in source.parents):
+                raise LoopError("Candidate output must stay in a private separate ledger.")
+            destination = parent / destination.name
+            destination.mkdir(mode=0o700, exist_ok=False)
+            def write_private(target, payload):
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+            for name in sorted(changed):
+                write_private(destination / "files" / name, after[name].encode("utf-8"))
+            write_private(destination / "reviewed.diff", encoded)
+            # Only a final private marker makes a crash-partial artifact usable.
+            write_private(destination / "COMPLETE.json", json.dumps({"patch_sha256": approved_sha256,
+                         "changed_files": sorted(changed)}, sort_keys=True).encode()+b"\n")
         return {
-            "status": "STAGED_OFFLINE", "approved_sha256": approved_sha256,
+            "status": "CANDIDATE_STAGED" if candidate_dir is not None else "STAGED_OFFLINE", "approved_sha256": approved_sha256,
             "changed_files": sorted(changed), "staged_hashes": {
                 name: digest(after[name].encode("utf-8")) for name in sorted(changed)
             }, "checks": checks, "project_changes": False, "runtime_tests_run": False,
             "models_called": 0, "human_approval_required_to_apply": True,
-            "notice": "Disposable staging only. No project code or tests executed.",
+            "notice": "Private candidate only. No project code or tests executed." if candidate_dir is not None else "Disposable staging only. No project code or tests executed.",
         }
 
 

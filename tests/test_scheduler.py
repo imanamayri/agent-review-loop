@@ -6,10 +6,11 @@ import sys
 import tempfile
 import unittest
 
-from duoloop import LoopError, demo_runner
-from queue_runner import MANIFEST, STOP, STATE
-from scheduler import ARM, HEARTBEAT, arm, batch_prepare, tick, tick_with_heartbeat, plist
+from duoloop import LoopError, demo_runner, PROPOSAL_SCHEMA
+from queue_runner import MANIFEST, STOP, STATE, prepare, choose, authorize
+from scheduler import ARM, HEARTBEAT, arm, batch_prepare, extend_batch, tick, tick_with_heartbeat, plist
 from job_runner import LEDGER
+from staging import syntax_check_node
 
 
 class SchedulerTest(unittest.TestCase):
@@ -32,6 +33,82 @@ class SchedulerTest(unittest.TestCase):
         raw = (self.queue / MANIFEST).read_bytes()
         code = "ARM " + hashlib.sha256(raw + str(hours).encode()).hexdigest()[:12]
         return arm(self.queue, hours, get_answer=lambda _: code, interactive=True)
+
+    def test_patch_candidate_stages_copy_without_running(self):
+        self.jobs = [dict(self.jobs[0], kind="patch")]
+        self.prepare(2)
+        self.authorize()
+        patch = "diff --git a/one.py b/one.py\n--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-def one(): return 1\n+def one(): return 2\n"
+        def mock(agent, prompt, schema):
+            if schema is PROPOSAL_SCHEMA:
+                return {"proposal": patch}
+            return {"verdict": "APPROVED", "findings": []}
+        result = tick(self.queue, mock)
+        self.assertEqual(result["status"], "CANDIDATE_STAGED")
+        self.assertEqual(result["model_calls_started"], 2)
+        base = self.queue / STATE / "job-0.candidate"
+        self.assertEqual((base / "files/one.py").read_text(), "def one(): return 2\n")
+        self.assertEqual((base / "reviewed.diff").read_text(), patch)
+        self.assertTrue((base / "COMPLETE.json").is_file())
+        self.assertEqual((self.project / "one.py").read_text(), "def one(): return 1\n")
+        self.assertEqual((base / "files/one.py").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(tick(self.queue, self.fail)["status"], "BATCH_COMPLETE")
+        private = json.loads((self.queue / STATE / "job-0.result.json").read_text())
+        self.assertFalse(private["stage"]["runtime_tests_run"])
+        self.assertTrue(private["stage"]["human_approval_required_to_apply"])
+
+    def test_patch_outside_scope_stops_without_artifact(self):
+        self.jobs = [dict(self.jobs[0], kind="patch")]
+        self.prepare(2)
+        self.authorize()
+        patch = "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-x\n+y\n"
+        def mock(agent, prompt, schema):
+            return {"proposal": patch} if schema is PROPOSAL_SCHEMA else {"verdict": "APPROVED", "findings": []}
+        self.assertEqual(tick(self.queue, mock)["status"], "STOPPED_INSPECT_LEDGER")
+        self.assertFalse((self.queue / STATE / "job-0.candidate").exists())
+        self.assertTrue((self.queue / STOP).exists())
+
+    def test_extend_completed_manual_queue_preserving_budget(self):
+        prepare(self.queue, self.project, "earlier", "First plan", ["one.py"], "codex", 2)
+        raw = (self.queue / MANIFEST).read_bytes()
+        code = "ENABLE " + hashlib.sha256(raw).hexdigest()[:12]
+        authorize(self.queue, get_answer=lambda _: code, interactive=True)
+        self.assertEqual(choose(self.queue, run=True, runner=demo_runner)["status"], "REVIEWED")
+        old = json.loads((self.queue / STATE / LEDGER).read_text())["jobs"]["earlier"]
+        self.assertEqual(extend_batch(self.queue, self.jobs[:1], 4)["status"], "EXTENDED_DISABLED")
+        self.assertEqual(tick(self.queue, self.fail)["status"], "NOT_ARMED")
+        self.assertEqual(self.authorize()["status"], "ARMED")
+        self.assertEqual(tick(self.queue, demo_runner)["status"], "REVIEWED")
+        history = json.loads((self.queue / STATE / LEDGER).read_text())["jobs"]
+        self.assertEqual(history["earlier"], old)
+        self.assertEqual(sum(v["reservation"] for v in history.values()), 4)
+        self.assertEqual(tick(self.queue, self.fail)["status"], "BATCH_COMPLETE")
+
+    def test_extend_retains_original_cap_when_not_raised(self):
+        prepare(self.queue, self.project, "earlier", "First plan", ["one.py"], "codex", 2)
+        raw = (self.queue / MANIFEST).read_bytes()
+        code = "ENABLE " + hashlib.sha256(raw).hexdigest()[:12]
+        authorize(self.queue, get_answer=lambda _: code, interactive=True)
+        choose(self.queue, run=True, runner=demo_runner)
+        extend_batch(self.queue, self.jobs[:1], 2)
+        self.authorize()
+        self.assertEqual(tick(self.queue, self.fail)["status"], "WAIT_DAILY_BUDGET")
+
+    def test_node_parser_does_not_execute_candidate(self):
+        check = syntax_check_node("candidate.mjs", "throw new Error('must never execute');\n")
+        if check["passed"] is None:
+            self.skipTest("Node parser unavailable")
+        self.assertTrue(check["passed"])
+        with self.assertRaises(LoopError):
+            syntax_check_node("candidate.mjs", "const = ;")
+
+    def test_typescript_parser(self):
+        check = syntax_check_node("candidate.ts", "const x: number = 1; throw new Error('do not run');")
+        if check["passed"] is None:
+            self.skipTest("Node 24 parser unavailable")
+        self.assertTrue(check["passed"])
+        with self.assertRaises(LoopError):
+            syntax_check_node("candidate.ts", "const x: number = ;")
 
     def test_not_armed_no_calls(self):
         self.prepare()

@@ -59,3 +59,8 @@ batch until those gates and the chosen call allowance are verified.
 ```sh
 python3 -m unittest discover -s tests -q
 ```
+
+The succeeding candidate-staging experiment adds an explicit `kind: "patch"`
+option and an extension command for a completed manual queue; see
+[CANDIDATE.md](CANDIDATE.md). It retains previous reservations and never executes
+or applies generated code to the original project.

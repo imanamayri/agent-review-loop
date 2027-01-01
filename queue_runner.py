@@ -24,6 +24,7 @@ MAX_JOBS = 20
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 TOP_KEYS = {"version", "enabled", "project", "daily_call_budget", "jobs"}
 JOB_KEYS = {"id", "approved", "task", "context", "context_sha256", "planner"}
+PATCH_KEYS = JOB_KEYS | {"kind"}
 
 
 def private_dir(path, create=False):
@@ -69,7 +70,7 @@ def validate(data):
         raise LoopError("Invalid queue schema, project path or daily budget (2–6 calls).")
     seen = set()
     for j in data["jobs"]:
-        if (not isinstance(j, dict) or set(j) != JOB_KEYS or not isinstance(j["id"], str)
+        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or not isinstance(j["id"], str)
                 or not JOB_ID.fullmatch(j["id"]) or j["id"] in seen
                 or type(j["approved"]) is not bool or not isinstance(j["task"], str)
                 or not j["task"].strip() or len(j["task"].encode()) > 4000
@@ -172,7 +173,7 @@ def choose(root, run=False, runner=None, outer_guard=None):
     args = SimpleNamespace(task=job["task"], demo=False, live=True, project=str(project),
                            context=job["context"], daily_call_budget=data["daily_call_budget"],
                            job_id=job["id"], state_dir=root / STATE, status_dir=None,
-                           kind="plan", planner=job["planner"], rounds=1, timeout=90,
+                           kind=job.get("kind", "plan"), stage_candidate=job.get("kind") == "patch", planner=job["planner"], rounds=1, timeout=90,
                            claude_model="haiku", codex_model="gpt-6.1-terra")
     result = execute_job(args, runner=runner, expected_context_hash=job["context_sha256"], guard=guard)
     return {k: v for k, v in result.items() if k != "private_result"}
@@ -199,7 +200,7 @@ def authorize(root, get_answer=None, interactive=None):
                       "task": job["task"], "context": job["context"],
                       "context_sha256": job["context_sha256"],
                       "max_calls": 2, "daily_call_budget": data["daily_call_budget"],
-                      "mode": "read-only review plan; no code execution or edits"}, indent=2))
+                      "mode": "private candidate patch; no project writes or execution" if job.get("kind") == "patch" else "read-only review plan; no code execution or edits"}, indent=2))
     answer = (get_answer or input)(f"Type {code} to authorize this job, or Enter to cancel: ")
     if answer != code:
         return {"status": "CANCELLED", "model_calls_started": 0}

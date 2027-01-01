@@ -185,6 +185,8 @@ class Ledger:
 def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
     if not args.task.strip() or len(args.task.encode()) > 4000 or SENSITIVE_TEXT.search(args.task):
         raise LoopError("Task is empty, oversized, or may contain credentials.")
+    if getattr(args, "stage_candidate", False) and (args.kind != "patch" or not args.live or args.rounds != 1):
+        raise LoopError("Candidate staging requires an explicitly scoped one-round patch job.")
     if args.demo and args.context:
         raise LoopError("Demo does not read a project context.")
     project = Path(args.project).expanduser()
@@ -223,6 +225,25 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
             result["job_id"] = args.job_id
             result["read_only_review"] = True
             result["sync_automatic"] = False
+            if getattr(args, "stage_candidate", False) and result["status"] == "REVIEWED":
+                from staging import stage_reviewed_patch
+                if guard is not None:
+                    guard()
+                patch = result["proposal"]
+                # Review approved this exact string. Never extract, repair or
+                # execute model text. Only the preapproved scoped copy changes.
+                patch_sha = hashlib.sha256(patch.encode()).hexdigest()
+                candidate = ledger.root / (args.job_id + ".candidate")
+                if source_digest(private_context(project, args.context)) != context_hash:
+                    raise LoopError("Selected context changed before candidate staging.")
+                stage = stage_reviewed_patch(project, args.context, patch, patch_sha, candidate_dir=candidate)
+                if source_digest(private_context(project, args.context)) != context_hash:
+                    raise LoopError("Selected context changed during candidate staging.")
+                if guard is not None:
+                    guard()
+                result["review_status"] = result["status"]
+                result["status"] = "CANDIDATE_STAGED"
+                result["stage"] = stage
             output = ledger.root / (args.job_id + ".result.json")
             atomic_json(output, result)
             ledger.finish(record, result["status"])

@@ -27,6 +27,21 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def prepare_jobs(project, jobs):
+    if not isinstance(jobs, list) or not 1 <= len(jobs) <= MAX_BATCH:
+        raise LoopError("One to three explicit jobs required.")
+    manifest = []
+    for j in jobs:
+        if not isinstance(j, dict) or set(j) not in ({"id", "task", "context", "planner"}, {"id", "task", "context", "planner", "kind"}):
+            raise LoopError("Unexpected job fields.")
+        if not isinstance(j["context"], list) or not 1 <= len(j["context"]) <= 8 or not all(isinstance(s, str) for s in j["context"]):
+            raise LoopError("Explicit source files required.")
+        ctx = private_context(project, j["context"])
+        manifest.append(dict(j, context=[c["path"] for c in ctx], approved=False,
+                             context_sha256=source_digest(ctx)))
+    return manifest
+
+
 def batch_prepare(root, project, jobs, cap=2):
     if not isinstance(jobs, list) or not 1 <= len(jobs) <= MAX_BATCH:
         raise LoopError("One to three explicit jobs required.")
@@ -34,15 +49,7 @@ def batch_prepare(root, project, jobs, cap=2):
     candidate = Path(root).expanduser().resolve()
     if project == candidate or project in candidate.parents or candidate in project.parents:
         raise LoopError("Project and private queue must be separate.")
-    manifest = []
-    for j in jobs:
-        if not isinstance(j, dict) or set(j) != {"id", "task", "context", "planner"}:
-            raise LoopError("Unexpected job fields.")
-        if not isinstance(j["context"], list) or not 1 <= len(j["context"]) <= 8 or not all(isinstance(s, str) for s in j["context"]):
-            raise LoopError("Explicit source files required.")
-        ctx = private_context(project, j["context"])
-        manifest.append(dict(j, context=[c["path"] for c in ctx], approved=False,
-                             context_sha256=source_digest(ctx)))
+    manifest = prepare_jobs(project, jobs)
     data = validate({"version": 1, "enabled": False, "project": str(project),
                      "daily_call_budget": cap, "jobs": manifest})
     root = private_dir(root, create=True)
@@ -57,11 +64,40 @@ def batch_prepare(root, project, jobs, cap=2):
     return {"status": "PREPARED_DISABLED", "jobs": len(jobs), "model_calls_started": 0}
 
 
-def check_snapshots(data):
+def extend_batch(root, jobs, cap):
+    """Append a bounded explicit job to a completed manual queue; keep its ledger."""
+    root = private_dir(root)
+    if os.path.lexists(root / STOP) or os.path.lexists(root / ARM):
+        raise LoopError("Do not extend a stopped or scheduled queue.")
+    raw = safe_read(root / MANIFEST, MAX_MANIFEST)
+    data = validate(decode(raw))
+    history = used_jobs(root)
+    if (not history or set(history) != {j["id"] for j in data["jobs"]}
+            or any(v.get("status") not in ("REVIEWED", "CANDIDATE_STAGED") for v in history.values())):
+        raise LoopError("Extension requires completed successful history.")
+    project = Path(data["project"])
+    if project.resolve(strict=True) != project or project == root or project in root.parents or root in project.parents:
+        raise LoopError("Project path changed or overlaps the queue.")
+    new = prepare_jobs(project, jobs)
+    if len(data["jobs"]) + len(new) > MAX_BATCH:
+        raise LoopError("At most three total jobs in this pilot ledger.")
+    if safe_read(root / MANIFEST, MAX_MANIFEST) != raw or used_jobs(root) != history or os.path.lexists(root / STOP) or os.path.lexists(root / ARM):
+        raise LoopError("Queue changed before extension.")
+    data["enabled"] = False
+    data["jobs"].extend(new)
+    data["daily_call_budget"] = cap
+    data = validate(data)
+    atomic_json(root / MANIFEST, data)
+    return {"status": "EXTENDED_DISABLED", "new_jobs": len(new), "previous_jobs_preserved": len(history), "model_calls_started": 0}
+
+
+def check_snapshots(data, pending=None):
     project = Path(data["project"])
     if project.resolve(strict=True) != project:
         raise LoopError("Project moved.")
     for j in data["jobs"]:
+        if pending is not None and j["id"] not in pending:
+            continue
         if source_digest(private_context(project, j["context"])) != j["context_sha256"]:
             raise LoopError("A source snapshot changed.")
 
@@ -72,22 +108,28 @@ def arm(root, hours=24, get_answer=None, interactive=None):
     if not interactive or type(hours) is not int or not 1 <= hours <= 48:
         raise LoopError("Arm requires a terminal and a 1–48 hour expiry.")
     root = private_dir(root)
-    if os.path.lexists(root / STOP) or os.path.lexists(root / ARM) or used_jobs(root):
-        raise LoopError("A fresh, unstarted batch is required; inspect existing state.")
+    if os.path.lexists(root / STOP) or os.path.lexists(root / ARM):
+        raise LoopError("A stopped or already scheduled batch cannot be armed.")
     raw = safe_read(root / MANIFEST, MAX_MANIFEST)
     data = validate(decode(raw))
-    if len(data["jobs"]) > MAX_BATCH or data["enabled"] or any(j["approved"] for j in data["jobs"]):
-        raise LoopError("Only a disabled, unapproved batch can be armed.")
-    check_snapshots(data)
+    history = used_jobs(root)
+    existing = {j["id"] for j in data["jobs"]}
+    pending = existing - set(history)
+    if (len(data["jobs"]) > MAX_BATCH or data["enabled"] or not pending
+            or not set(history) <= existing
+            or any(v.get("status") not in ("REVIEWED", "CANDIDATE_STAGED") for v in history.values())
+            or any(j["approved"] for j in data["jobs"] if j["id"] in pending)):
+        raise LoopError("Only disabled, unapproved pending jobs can be armed.")
+    check_snapshots(data, pending)
     approval = "ARM " + digest(raw + str(hours).encode())[:12]
-    print(json.dumps({"mode": "read-only plans", "expires_in_hours": hours,
-                      "max_total_calls": 2*len(data["jobs"]), "daily_call_budget": data["daily_call_budget"],
-                      "project": data["project"], "jobs": data["jobs"]}, indent=2))
+    print(json.dumps({"mode": "read-only plans or private candidate staging only; no project writes or execution", "expires_in_hours": hours,
+                      "max_new_calls": 2*len(pending), "prior_calls_reserved": sum(v["reservation"] for v in history.values()), "daily_call_budget": data["daily_call_budget"],
+                      "project": data["project"], "jobs": [j for j in data["jobs"] if j["id"] in pending]}, indent=2))
     if (get_answer or input)(f"Type {approval} to authorize this bounded batch, or Enter to cancel: ") != approval:
         return {"status": "CANCELLED", "model_calls_started": 0}
-    if safe_read(root / MANIFEST, MAX_MANIFEST) != raw or os.path.lexists(root / STOP) or os.path.lexists(root / ARM) or used_jobs(root):
+    if safe_read(root / MANIFEST, MAX_MANIFEST) != raw or os.path.lexists(root / STOP) or os.path.lexists(root / ARM) or used_jobs(root) != history:
         raise LoopError("Batch changed while awaiting approval.")
-    check_snapshots(data)
+    check_snapshots(data, pending)
     for job in data["jobs"]:
         job["approved"] = True
     data["enabled"] = True
@@ -200,6 +242,9 @@ def main(argv=None):
     prepare.add_argument("--project", required=True, type=Path)
     prepare.add_argument("--jobs-file", required=True, type=Path, help="Private owner-authored JSON; never a remote instruction source.")
     prepare.add_argument("--daily-call-budget", type=int, default=2)
+    extend = commands.add_parser("extend-batch")
+    extend.add_argument("--jobs-file", required=True, type=Path)
+    extend.add_argument("--daily-call-budget", required=True, type=int)
     cmds = commands.add_parser("arm")
     cmds.add_argument("--hours", type=int, default=24)
     commands.add_parser("tick")
@@ -209,6 +254,8 @@ def main(argv=None):
     try:
         if args.command == "prepare-batch":
             result = batch_prepare(args.queue_dir, args.project, decode(safe_read(args.jobs_file, MAX_MANIFEST)), args.daily_call_budget)
+        elif args.command == "extend-batch":
+            result = extend_batch(args.queue_dir, decode(safe_read(args.jobs_file, MAX_MANIFEST)), args.daily_call_budget)
         elif args.command == "arm":
             result = arm(args.queue_dir, args.hours)
         elif args.command == "tick":
