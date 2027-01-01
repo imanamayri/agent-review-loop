@@ -128,7 +128,7 @@ def used_jobs(root):
     return data["jobs"]
 
 
-def choose(root, run=False, runner=None):
+def choose(root, run=False, runner=None, outer_guard=None):
     root = private_dir(root)
     manifest = root / MANIFEST
     raw = safe_read(manifest, MAX_MANIFEST)
@@ -136,6 +136,8 @@ def choose(root, run=False, runner=None):
     checksum = hashlib.sha256(raw).digest()
 
     def guard():
+        if outer_guard is not None:
+            outer_guard()
         if os.path.lexists(root / STOP):
             raise LoopError("STOP marker present; no next model call is authorized.")
         if hashlib.sha256(safe_read(manifest, MAX_MANIFEST)).digest() != checksum:
