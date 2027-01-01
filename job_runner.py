@@ -182,7 +182,7 @@ class Ledger:
         self.save()
 
 
-def execute_job(args, runner=None):
+def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
     if not args.task.strip() or len(args.task.encode()) > 4000 or SENSITIVE_TEXT.search(args.task):
         raise LoopError("Task is empty, oversized, or may contain credentials.")
     if args.demo and args.context:
@@ -190,6 +190,10 @@ def execute_job(args, runner=None):
     project = Path(args.project).expanduser()
     context = private_context(project, args.context)
     context_hash = source_digest(context)
+    if expected_context_hash is not None and context_hash != expected_context_hash:
+        raise LoopError("Selected context differs from the approved snapshot.")
+    if guard is not None:
+        guard()
     fingerprint = hashlib.sha256(json.dumps({
         "task": args.task, "context_hash": context_hash, "kind": args.kind,
         "planner": args.planner, "rounds": args.rounds, "live": args.live,
@@ -202,9 +206,13 @@ def execute_job(args, runner=None):
     actual_runner = runner or (LiveRunner(args.timeout, args.claude_model, args.codex_model)
                                if args.live else demo_runner)
     with Ledger(args.state_dir, args.status_dir) as ledger:
+        if guard is not None:
+            guard()
         record = ledger.claim(args.job_id, fingerprint, 2 * args.rounds if args.live else 0,
                               args.daily_call_budget if args.daily_call_budget is not None else 0)
         def logged(agent, prompt, schema):
+            if guard is not None:
+                guard()
             ledger.phase(record, agent, args.live)
             return actual_runner(agent, prompt, schema)
         try:
