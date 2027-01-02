@@ -72,3 +72,22 @@ It will not approve more reservations than the new cap minus today's prior
 reservations. The existing private ledgers remain intact. No calls begin
 inside approval itself; the installed dispatcher handles the registered
 batch. Update the pinned worker only when unloaded and no job is running.
+
+## Optional independently scoped batches
+
+Use `approve-batch --independent` only when the owner explicitly confirms
+that all jobs are independent. The controller also rejects overlapping
+selected source files. The exact local approval pins that option along
+with the tasks, expiry, cap and registry. Existing approvals keep their
+original fail-closed behavior.
+
+A valid completed REVISE-only result exhausting its reserved review rounds
+remains terminal ROUND_LIMIT; it is not staged, retried, or used by another
+job. Other approved independent jobs may run on subsequent ticks within the
+original expiry and aggregate budget. Malformed results, unsafe findings,
+BLOCKED, provider failure, unexpected scope, changed snapshots, and any
+STOP still halt work. The previous reservation remains counted and the
+ledger remains immutable. No original project files are changed.
+
+Existing stopped queues and controller STOP markers are not cleared by
+this upgrade. Inspect them and explicitly authorize any recovery separately.

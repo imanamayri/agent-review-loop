@@ -14,10 +14,10 @@ import plistlib
 import stat
 import sys
 
-from duoloop import LoopError
-from job_runner import atomic_json, now
+from duoloop import LoopError, SENSITIVE_TEXT, checked_json, REVIEW_SCHEMA
+from job_runner import atomic_json, now, MAX_LEDGER_BYTES
 from queue_runner import (MANIFEST, MAX_MANIFEST, MANAGED, STOP, decode,
-                          private_dir, safe_read, used_jobs, validate, job_max_calls)
+                          private_dir, safe_read, used_jobs, validate, job_max_calls, STATE)
 from scheduler import ARM, MAX_ARM, digest, stop, tick_with_heartbeat, plist, arm, check_snapshots
 
 REGISTRY = "controller.json"
@@ -27,6 +27,7 @@ MAX_QUEUES = 100
 MAX_GLOBAL_CALLS = 12
 TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
 OK = {"REVIEWED", "CANDIDATE_STAGED"}
+ACTIVE = {"active", "active_independent"}
 
 
 def encoded(x):
@@ -61,7 +62,7 @@ def registry(root):
         raise LoopError("Invalid controller registry.")
     for e in r["queues"]:
         if (not isinstance(e, dict) or set(e) != {"path", "mode", "manifest_sha256", "history_sha256", "arm_sha256"}
-                or e["mode"] not in ("history", "active") or not Path(e["path"]).is_absolute()):
+                or e["mode"] not in {"history"} | ACTIVE or not Path(e["path"]).is_absolute()):
             raise LoopError("Invalid queue registration.")
     return raw, r
 
@@ -89,6 +90,51 @@ def queue_facts(root, path):
     return q, raw, data, history, arm_raw
 
 
+def check_independent(data):
+    """Owner opts in; disjoint files are an additional necessary condition."""
+    seen=set()
+    for j in data["jobs"]:
+        paths=set(j["context"])
+        if paths & seen:
+            raise LoopError("Independent batch source scopes overlap.")
+        seen.update(paths)
+
+
+def normal_rejection(q, job, record):
+    """A completed, valid REVISE-only result is not a security exception."""
+    state=private_dir(q/STATE)
+    result=decode(safe_read(state/(job["id"]+".result.json"),MAX_LEDGER_BYTES))
+    rounds=job.get("rounds",1)
+    if (not isinstance(result,dict) or record.get("status")!="ROUND_LIMIT" or record.get("phase")!="finished"
+            or record.get("reservation")!=2*rounds or record.get("model_calls_started")!=2*rounds
+            or result.get("status")!="ROUND_LIMIT" or result.get("job_id")!=job["id"]
+            or result.get("models_called")!=2*rounds or result.get("project_changes") is not False
+            or result.get("read_only_review") is not True
+            or result.get("human_approval_required") is not True
+            or os.path.lexists(state/(job["id"]+".candidate"))
+            or not isinstance(result.get("history"),list) or len(result["history"])!=rounds):
+        raise LoopError("Unverified rejection; stop and inspect.")
+    reviewer="claude" if job["planner"]=="codex" else "codex"
+    for i, review in enumerate(result["history"],1):
+        if (not isinstance(review,dict) or set(review)!={"round","planner","reviewer","verdict","findings"}
+                or review["round"]!=i or review["planner"]!=job["planner"] or review["reviewer"]!=reviewer
+                or review["verdict"]!="REVISE"):
+            raise LoopError("Unverified review result.")
+        checked_json(json.dumps({"verdict":review["verdict"],"findings":review["findings"]}),REVIEW_SCHEMA)
+        if any(SENSITIVE_TEXT.search(f) for f in review["findings"]):
+            raise LoopError("Unsafe rejection findings.")
+    return True
+
+
+def check_rejections(e,q,data,history):
+    for j in data["jobs"]:
+        record=history.get(j["id"])
+        if record is None or record.get("status") in OK:
+            continue
+        if e["mode"]!="active_independent" or not normal_rejection(q,j,record):
+            raise LoopError("Active batch needs inspection.")
+
+
 def entry(root, path, mode):
     q, raw, data, history, arm_raw = queue_facts(root, path)
     if any(v["status"] == "RUNNING" for v in history.values()):
@@ -97,6 +143,10 @@ def entry(root, path, mode):
         if not history or not (set(history) == {j["id"] for j in data["jobs"]} or os.path.lexists(q / STOP)):
             raise LoopError("History-only registration requires completed or stopped work.")
     else:
+        if mode not in ACTIVE:
+            raise LoopError("Invalid registration mode.")
+        if mode == "active_independent":
+            check_independent(data)
         if arm_raw is None or os.path.lexists(q / STOP) or os.path.lexists(q / MANAGED):
             raise LoopError("Active registration requires an unused, locally armed queue.")
         ar = decode(arm_raw)
@@ -120,9 +170,14 @@ def inspect(root, r, *, running_path=None):
                 (digest(arm_raw) if arm_raw else None) != e["arm_sha256"]
                 or (str(q) != running_path and history_sha(history) != e["history_sha256"])):
             raise LoopError("Registered queue changed; stop and inspect.")
-        if e["mode"] == "active":
+        if e["mode"] in ACTIVE:
+            if e["mode"] == "active_independent":
+                check_independent(data)
             marker = decode(safe_read(q / MANAGED, 4096))
-            if marker != {"controller": str(root), "manifest_sha256": e["manifest_sha256"]}:
+            expected={"controller": str(root), "manifest_sha256": e["manifest_sha256"]}
+            if e["mode"]=="active_independent":
+                expected["mode"]="active_independent"
+            if marker != expected:
                 raise LoopError("Controller ownership changed.")
         current_ids = {j["id"] for j in data["jobs"]}
         if current_ids & ids:
@@ -132,7 +187,22 @@ def inspect(root, r, *, running_path=None):
             raise LoopError("Unexpected running job.")
         records.update(history)
         facts.append((e, q, data, history, arm_raw))
+    # An unexpected mixed pending registry is not valid even if individual markers match.
+    unfinished=[e for e,q,data,h,a in facts if e["mode"] in ACTIVE and set(h)!={j["id"] for j in data["jobs"]}]
+    if len(unfinished)>1 and any(e["mode"]=="active_independent" for e in unfinished):
+        raise LoopError("Independent batch unexpectedly overlaps another pending batch.")
     return facts, records, ids
+
+
+def check_batch_isolation(facts, independent):
+    # A new owner-approved independent batch must not coexist with pending
+    # batches that have not been independently scoped. Conversely no later
+    # batch is registered while the independent batch has pending work.
+    for e,q,data,history,_ in facts:
+        if e["mode"] in ACTIVE and set(history)!={j["id"] for j in data["jobs"]}:
+            if independent or e["mode"]=="active_independent":
+                raise LoopError("Finish or inspect the existing active batch before registering another.")
+
 
 
 def exclusive_json(path, value):
@@ -172,7 +242,8 @@ def register(root, path, get_answer=None, interactive=None):
         raw,r=registry(root)
         if os.path.lexists(root / STOP) or len(r["queues"]) >= MAX_QUEUES:
             raise LoopError("Controller stopped or registry full.")
-        _, _, ids=inspect(root,r)
+        facts, _, ids=inspect(root,r)
+        check_batch_isolation(facts,False)
         e,data,history=entry(root,path,"active")
         if {j["id"] for j in data["jobs"]} & ids or any(x["path"] == e["path"] for x in r["queues"]):
             raise LoopError("Duplicate queue or job IDs.")
@@ -193,7 +264,7 @@ def register(root, path, get_answer=None, interactive=None):
     return {"status":"REGISTERED","model_calls_started":0}
 
 
-def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=None):
+def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=None, *, independent=False):
     """One explicit local approval for a disabled batch and global cap.
     
     This never starts a call itself. The dispatcher alone executes the newly
@@ -210,7 +281,8 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
         old,r=registry(root)
         if os.path.lexists(root/STOP) or len(r["queues"]) >= MAX_QUEUES:
             raise LoopError("Controller stopped or registry full.")
-        _,records,ids=inspect(root,r)
+        facts,records,ids=inspect(root,r)
+        check_batch_isolation(facts,independent)
         q,raw,data,history,arm_raw=queue_facts(root,path)
         if (data["enabled"] or history or arm_raw is not None or
                 os.path.lexists(q/STOP) or os.path.lexists(q/MANAGED) or
@@ -219,14 +291,20 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
                 any(x["path"] == str(q) for x in r["queues"]) or
                 {j["id"] for j in data["jobs"]} & ids):
             raise LoopError("Only a new, disabled, unique batch can be approved.")
+        if type(independent) is not bool:
+            raise LoopError("Invalid independence setting.")
+        if independent:
+            check_independent(data)
         check_snapshots(data)
         day=now()[:10]
         previous=reserved(records,day)
         planned=sum(job_max_calls(j) for j in data["jobs"])
         if planned>6 or previous+planned>new_cap:
             raise LoopError("Requested batch exceeds today's total reservations.")
-        code="APPROVE "+digest(old+raw+encoded({"queue":str(q),"cap":new_cap,"hours":hours,"day":day}))[:12]
+        code="APPROVE "+digest(old+raw+encoded({"queue":str(q),"cap":new_cap,"hours":hours,"day":day,"independent":independent}))[:12]
         print(json.dumps({"mode":"local approved plans or private candidate staging only; no project writes, execution or paid overage",
+                          "independent_jobs":independent,
+                          "on_round_limit":"quarantine this job; continue only independent approved jobs" if independent else "stop all",
                           "previous_global_cap":r["daily_call_budget"],"new_global_cap":new_cap,
                           "prior_calls_reserved_today":previous,"max_new_calls":planned,"expires_in_hours":hours,
                           "project":data["project"],"jobs":data["jobs"]},indent=2))
@@ -243,8 +321,11 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
             raise LoopError("Batch not armed.")
         if os.path.lexists(root/STOP) or now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old:
             raise LoopError("Controller changed; armed batch not registered.")
-        e,_,_=entry(root,q,"active")
-        exclusive_json(q/MANAGED,{"controller":str(root),"manifest_sha256":e["manifest_sha256"]})
+        e,_,_=entry(root,q,"active_independent" if independent else "active")
+        marker={"controller":str(root),"manifest_sha256":e["manifest_sha256"]}
+        if independent:
+            marker["mode"]="active_independent"
+        exclusive_json(q/MANAGED,marker)
         r["daily_call_budget"]=new_cap;r["queues"].append(e)
         inspect(root,r)
         atomic_json(root/REGISTRY,r)
@@ -273,8 +354,9 @@ def tick(root, runner=None):
             for e,q,data,history,arm_raw in facts:
                 if e["mode"]=="history":
                     continue
-                if any(v["status"] not in OK for v in history.values()) or os.path.lexists(q/STOP):
+                if os.path.lexists(q/STOP):
                     raise LoopError("Active batch needs inspection.")
+                check_rejections(e,q,data,history)
                 if dt.datetime.fromisoformat(decode(arm_raw)["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
                     continue
                 pending=[j for j in data["jobs"] if j["id"] not in history]
@@ -288,10 +370,13 @@ def tick(root, runner=None):
                     if (os.path.lexists(root/STOP) or now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=raw):
                         raise LoopError("Controller scope, budget day, or stop state changed.")
                     _, current, _=inspect(root,r,running_path=str(q))
+                    if e["mode"]=="active_independent":
+                        check_rejections(e,q,data,history)
                     if reserved(current,day)>r["daily_call_budget"]:
                         raise LoopError("Global budget exhausted.")
                 guard()
-                value=tick_with_heartbeat(q,runner,controller_guard=guard)
+                value=tick_with_heartbeat(q,runner,controller_guard=guard,
+                                          independent=e["mode"]=="active_independent")
                 after=used_jobs(q)
                 if any(after.get(k)!=v for k,v in history.items()):
                     raise LoopError("Previously completed history changed.")
@@ -300,7 +385,11 @@ def tick(root, runner=None):
                 e["history_sha256"]=history_sha(after)
                 atomic_json(root/REGISTRY,r)
                 _,records,_=inspect(root,r)
-                if value["status"] not in OK | {"WAIT_DAILY_BUDGET","EXPIRED","BATCH_COMPLETE"}:
+                if value["status"]=="ROUND_LIMIT" and e["mode"]=="active_independent":
+                    if os.path.lexists(root/STOP) or os.path.lexists(q/STOP):
+                        raise LoopError("Stop requested during rejection.")
+                    check_rejections(e,q,data,after)
+                elif value["status"] not in OK | {"WAIT_DAILY_BUDGET","EXPIRED","BATCH_COMPLETE"}:
                     stop(root)
                 return report(value["status"],job_id=j["id"],reserved_today=reserved(records,day),
                               daily_call_budget=r["daily_call_budget"])
@@ -334,6 +423,7 @@ def main(argv=None):
     approve.add_argument("--queue-dir",required=True,type=Path)
     approve.add_argument("--daily-call-budget",required=True,type=int)
     approve.add_argument("--hours",type=int,default=8)
+    approve.add_argument("--independent",action="store_true",help="Owner confirms tasks are independent and disjoint; ordinary REVISE exhaustion does not stop other jobs.")
     sub.add_parser("tick"); sub.add_parser("stop")
     preview=sub.add_parser("plist-preview");preview.add_argument("--interval",type=int,default=300)
     args=p.parse_args(argv)
@@ -344,7 +434,7 @@ def main(argv=None):
         elif args.cmd=="register":
             result=register(root,args.queue_dir)
         elif args.cmd=="approve-batch":
-            result=approve_batch(root,args.queue_dir,args.daily_call_budget,args.hours)
+            result=approve_batch(root,args.queue_dir,args.daily_call_budget,args.hours,independent=args.independent)
         elif args.cmd=="tick":
             result=tick(root)
         elif args.cmd=="stop":

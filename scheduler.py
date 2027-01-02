@@ -157,10 +157,12 @@ def stop(root):
         pass
 
 
-def tick(root, runner=None, *, controller_guard=None):
+def tick(root, runner=None, *, controller_guard=None, independent=False):
     root = private_dir(root)
     def result(status, calls=0):
         return {"status": status, "model_calls_started": calls, "project_changes": False}
+    if independent and (controller_guard is None or not os.path.lexists(root / MANAGED)):
+        raise LoopError("Independent mode requires the registered controller.")
     if os.path.lexists(root / MANAGED) and controller_guard is None:
         return result("MANAGED_BY_CONTROLLER")
     if os.path.lexists(root / STOP):
@@ -184,7 +186,7 @@ def tick(root, runner=None, *, controller_guard=None):
                 or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > 6):
             raise LoopError("Invalid armed batch.")
         history = used_jobs(root)
-        if any(v.get("status") in ("FAILED", "INTERRUPTED", "BLOCKED", "ROUND_LIMIT") for v in history.values()):
+        if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT"}) for v in history.values()):
             stop(root)
             return result("NEEDS_INSPECTION")
         if any(v.get("status") == "RUNNING" for v in history.values()):
@@ -210,7 +212,7 @@ def tick(root, runner=None, *, controller_guard=None):
                 raise LoopError("Schedule record changed.")
         guard()
         value = choose(root, run=True, runner=runner, outer_guard=guard, managed=controller_guard is not None)
-        if value["status"] in ("BLOCKED", "ROUND_LIMIT"):
+        if value["status"] == "BLOCKED" or (value["status"] == "ROUND_LIMIT" and not independent):
             stop(root)
         return value
     except (LoopError, OSError, ValueError, UnicodeError, KeyError, TypeError):
@@ -219,9 +221,9 @@ def tick(root, runner=None, *, controller_guard=None):
         return {"status": "STOPPED_INSPECT_LEDGER", "project_changes": False}
 
 
-def tick_with_heartbeat(root, runner=None, *, controller_guard=None):
+def tick_with_heartbeat(root, runner=None, *, controller_guard=None, independent=False):
     root = private_dir(root)
-    value = tick(root, runner=runner, controller_guard=controller_guard)
+    value = tick(root, runner=runner, controller_guard=controller_guard, independent=independent)
     # Redacted scheduler heartbeat. No task, code, paths, or provider output.
     atomic_json(root / HEARTBEAT, dict(value, checked_at=now()))
     # Optional one-way projection; failures never trigger a model retry.

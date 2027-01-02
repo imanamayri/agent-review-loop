@@ -248,6 +248,8 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
                 result["review_status"] = result["status"]
                 result["status"] = "CANDIDATE_STAGED"
                 result["stage"] = stage
+            if guard is not None:
+                guard()
             output = ledger.root / (args.job_id + ".result.json")
             atomic_json(output, result)
             ledger.finish(record, result["status"])

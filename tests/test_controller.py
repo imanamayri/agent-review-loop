@@ -176,4 +176,106 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(registry(self.root)[1]["daily_call_budget"],4)
         self.assertFalse((q/MANAGED).exists())
 
+    def independent_batch(self, cap=6):
+        initialize(self.root,cap)
+        q=self.base/"independent"
+        jobs=[]
+        for i in range(3):
+            path=f"independent{i}.py"
+            (self.project/path).write_text(f"value = {i}\n")
+            jobs.append({"id":f"independent-{i}","task":"Review sample source","context":[path],"planner":"codex"})
+        batch_prepare(q,self.project,jobs,6)
+        approve_batch(self.root,q,cap,8,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,independent=True)
+        return q
+
+    def test_independent_rejection_quarantined_then_next_jobs(self):
+        q=self.independent_batch()
+        def revise(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"REVISE","findings":["Ordinary correctness issue."]}
+        self.assertEqual(tick(self.root,revise)["status"],"ROUND_LIMIT")
+        first=used_jobs(q)["independent-0"]
+        self.assertFalse((q/STOP).exists())
+        self.assertFalse((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],4)
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],6)
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+        self.assertEqual(used_jobs(q)["independent-0"],first)
+        self.assertFalse((q/STATE/"independent-0.candidate").exists())
+
+    def test_independent_blocked_still_stops_globally(self):
+        q=self.independent_batch()
+        def blocked(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"BLOCKED","findings":["Unsafe context."]}
+        self.assertEqual(tick(self.root,blocked)["status"],"BLOCKED")
+        self.assertTrue((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,self.fail)["status"],"PAUSED")
+        self.assertEqual(len(used_jobs(q)),1)
+
+    def test_independent_rejects_overlap_before_approval(self):
+        initialize(self.root,6)
+        q=self.base/"overlap"
+        batch_prepare(q,self.project,[{"id":f"overlap-{i}","task":"Review sample","context":["one.py"],"planner":"codex"} for i in range(2)],6)
+        with self.assertRaises(LoopError):
+            approve_batch(self.root,q,6,get_answer=self.fail,interactive=True,independent=True)
+        self.assertFalse((q/MANAGED).exists())
+
+    def test_independent_missing_rejection_result_stops(self):
+        q=self.independent_batch()
+        def revise(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"REVISE","findings":["Ordinary problem."]}
+        self.assertEqual(tick(self.root,revise)["status"],"ROUND_LIMIT")
+        (q/STATE/"independent-0.result.json").unlink()
+        self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
+        self.assertTrue((self.root/STOP).exists())
+
+    def test_old_approved_round_limit_still_stops(self):
+        q=self.queue("old")
+        initialize(self.root,4);self.add(q)
+        def revise(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"REVISE","findings":["Ordinary issue."]}
+        self.assertEqual(tick(self.root,revise)["status"],"ROUND_LIMIT")
+        self.assertTrue((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,self.fail)["status"],"PAUSED")
+
+    def test_independent_provider_error_still_stops(self):
+        q=self.independent_batch()
+        def broken(*args):
+            raise LoopError("provider failed")
+        self.assertEqual(tick(self.root,broken)["status"],"STOPPED_INSPECT_LEDGER")
+        self.assertTrue((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,self.fail)["status"],"PAUSED")
+        self.assertEqual(len(used_jobs(q)),1)
+
+    def test_independent_explicit_stop_between_jobs(self):
+        q=self.independent_batch()
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+        (q/STOP).touch()
+        self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
+        self.assertEqual(len(used_jobs(q)),1)
+
+    def test_independent_stale_next_context_stops(self):
+        q=self.independent_batch()
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+        (self.project/"independent1.py").write_text("value = 99\n")
+        self.assertEqual(tick(self.root,self.fail)["status"],"STOPPED_INSPECT_LEDGER")
+        self.assertTrue((self.root/STOP).exists())
+        self.assertEqual(len(used_jobs(q)),1)
+
+    def test_independent_batch_cannot_coexist_with_pending_batch(self):
+        q=self.independent_batch()
+        new=self.queue("other")
+        with self.assertRaises(LoopError):
+            self.add(new)
+        self.assertFalse((new/MANAGED).exists())
+
+    def test_existing_mode_cannot_be_changed_in_registry(self):
+        q=self.queue("old")
+        initialize(self.root,4);self.add(q)
+        r=registry(self.root)[1]
+        r["queues"][0]["mode"]="active_independent"
+        atomic_json(self.root/REGISTRY,r)
+        self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
+        self.assertTrue((self.root/STOP).exists())
+        self.assertFalse(used_jobs(q))
+
 if __name__=="__main__":unittest.main()
