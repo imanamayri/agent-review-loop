@@ -11,6 +11,11 @@ from unittest.mock import patch
 import duoloop
 
 ROOT = Path(__file__).resolve().parents[1]
+# Python startup on older macOS hardware can take several seconds.
+# These are test harness allowances; live timeouts and the explicit
+# timeout/no-retry test are deliberately unchanged.
+FAKE_STARTUP_TIMEOUT = 30
+ENTRYPOINT_TIMEOUT = 90
 FAKE = '''
 import json, os, sys
 from pathlib import Path
@@ -47,7 +52,7 @@ class SubprocessTests(unittest.TestCase):
                    "ANTHROPIC_API_KEY": "synthetic", "GH_TOKEN": "synthetic"}
             r = subprocess.run([sys.executable, str(ROOT / "duoloop.py"),
                                 "--live", "--project", str(project), "Synthetic task"],
-                               env=env, capture_output=True, text=True, timeout=5)
+                               env=env, capture_output=True, text=True, timeout=ENTRYPOINT_TIMEOUT)
             self.assertEqual(r.returncode, 0, r.stderr)
             data = json.loads(r.stdout)
             self.assertEqual(data["status"], "REVIEWED")
@@ -69,7 +74,7 @@ class SubprocessTests(unittest.TestCase):
             self.make_executable(tmp, "claude", "raise SystemExit(5)")
             self.make_executable(tmp, "codex", FAKE)
             with patch.dict(os.environ, {"PATH": tmp, "HOME": tmp}, clear=True):
-                runner = duoloop.LiveRunner(1)
+                runner = duoloop.LiveRunner(FAKE_STARTUP_TIMEOUT)
                 with self.assertRaisesRegex(duoloop.LoopError, "status 5"):
                     runner("claude", "test", duoloop.PROPOSAL_SCHEMA)
         with self.assertRaises(duoloop.LoopError):
@@ -79,3 +84,4 @@ class SubprocessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
