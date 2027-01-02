@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from duoloop import LoopError, MAX_OUTPUT, SENSITIVE_TEXT, private_context
+from duoloop import LoopError, JobQualityError, MAX_OUTPUT, SENSITIVE_TEXT, private_context
 
 
 MAX_PATCH = 32000
@@ -102,12 +102,12 @@ def syntax_check_node(name, content):
             proc = subprocess.run([node, "--input-type=module", "-e", script], input=raw,
                                   capture_output=True, env=env, timeout=10, check=False)
             if proc.returncode or len(proc.stdout) > MAX_OUTPUT or len(proc.stderr) > MAX_OUTPUT:
-                raise LoopError("Candidate TypeScript syntax parser rejected the source.")
+                raise JobQualityError("SYNTAX_REJECTED")
             raw = proc.stdout
         proc = subprocess.run([node, "--input-type=module", "--check"], input=raw,
                               capture_output=True, env=env, timeout=10, check=False)
         if proc.returncode or len(proc.stdout) > MAX_OUTPUT or len(proc.stderr) > MAX_OUTPUT:
-            raise LoopError("Candidate JavaScript syntax parser rejected the source.")
+            raise JobQualityError("SYNTAX_REJECTED")
     except subprocess.TimeoutExpired as e:
         raise LoopError("Candidate syntax check timed out.") from e
     return {"file": name, "check": check, "passed": True}
@@ -198,7 +198,7 @@ def stage_reviewed_patch(project, selected, patch, approved_sha256, *, candidate
                 try:
                     ast.parse(after[name], filename=name)
                 except SyntaxError as e:
-                    raise LoopError("Staged Python failed syntax check.") from e
+                    raise JobQualityError("SYNTAX_REJECTED") from e
                 checks.append({"file": name, "check": "python_syntax", "passed": True})
             elif name in changed and candidate_dir is not None and Path(name).suffix in (".mjs", ".ts"):
                 checks.append(syntax_check_node(name, after[name]))

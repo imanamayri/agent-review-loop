@@ -32,7 +32,7 @@ ROUND_KEYS = PATCH_KEYS | {"rounds"}
 
 
 def job_max_calls(job):
-    return 2 * job.get("rounds", 1)
+    return 1 if job.get("kind")=="solo_plan" else 2 * job.get("rounds", 1)
 
 
 def private_dir(path, create=False):
@@ -78,7 +78,7 @@ def validate(data):
         raise LoopError("Invalid queue schema, project path or daily budget (2–12 calls).")
     seen = set()
     for j in data["jobs"]:
-        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS, ROUND_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or type(j.get("rounds", 1)) is not int or j.get("rounds", 1) not in (1, 2) or not isinstance(j["id"], str)
+        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS, ROUND_KEYS) or j.get("kind", "plan") not in ("plan", "patch", "solo_plan") or type(j.get("rounds", 1)) is not int or j.get("rounds", 1) not in (1, 2) or (j.get("kind")=="solo_plan" and j.get("rounds",1)!=1) or not isinstance(j["id"], str)
                 or not JOB_ID.fullmatch(j["id"]) or j["id"] in seen
                 or type(j["approved"]) is not bool or not isinstance(j["task"], str)
                 or not j["task"].strip() or len(j["task"].encode()) > 4000
@@ -141,13 +141,15 @@ def used_jobs(root):
     return data["jobs"]
 
 
-def choose(root, run=False, runner=None, outer_guard=None, managed=False):
+def choose(root, run=False, runner=None, outer_guard=None, managed=False, *, selected_job_id=None):
     root = private_dir(root)
     if run and os.path.lexists(root / MANAGED) and not managed:
         return {"status": "MANAGED_BY_CONTROLLER", "model_calls_started": 0, "project_changes": False}
     manifest = root / MANIFEST
     raw = safe_read(manifest, MAX_MANIFEST)
     data = validate(decode(raw))
+    if run and not managed and any(j.get("kind")=="solo_plan" for j in data["jobs"]):
+        return {"status":"MANAGED_CONTROLLER_REQUIRED","model_calls_started":0,"project_changes":False}
     if run and not managed and (data["daily_call_budget"] > LEGACY_BATCH_CALLS or sum(job_max_calls(j) for j in data["jobs"]) > LEGACY_BATCH_CALLS):
         return {"status":"MANAGED_CONTROLLER_REQUIRED","model_calls_started":0,"project_changes":False}
     checksum = hashlib.sha256(raw).digest()
@@ -172,7 +174,14 @@ def choose(root, run=False, runner=None, outer_guard=None, managed=False):
     eligible = [j for j in data["jobs"] if j["id"] not in history]
     if not eligible:
         return {"status": "NO_NEW_JOB", "model_calls_started": 0, "project_changes": False}
-    job = eligible[0]  # ordered; don't skip past a pending approval
+    if selected_job_id is not None:
+        if not managed or not run or not all(j["approved"] for j in eligible):
+            raise LoopError("Only a managed approved selection can bypass pending order.")
+        matches=[j for j in eligible if j["id"]==selected_job_id]
+        if len(matches)!=1: raise LoopError("Selected job is not pending.")
+        job=matches[0]
+    else:
+        job = eligible[0]  # legacy ordered approval
     project = Path(data["project"])
     if project.resolve(strict=True) != project or project == root or project in root.parents or root in project.parents:
         raise LoopError("Project directory changed or overlaps the queue.")

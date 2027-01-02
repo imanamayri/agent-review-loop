@@ -53,6 +53,8 @@ def batch_prepare(root, project, jobs, cap=2, *, scaled=False):
     candidate = Path(root).expanduser().resolve()
     if project == candidate or project in candidate.parents or candidate in project.parents:
         raise LoopError("Project and private queue must be separate.")
+    if any(isinstance(j,dict) and j.get("kind")=="solo_plan" for j in jobs) and not scaled:
+        raise LoopError("Solo work requires explicit independent controller preparation.")
     manifest = prepare_jobs(project, jobs, scaled=scaled)
     data = validate({"version": 1, "enabled": False, "project": str(project),
                      "daily_call_budget": cap, "jobs": manifest})
@@ -125,7 +127,7 @@ def arm(root, hours=24, get_answer=None, interactive=None, *, scaled=False):
     history = used_jobs(root)
     existing = {j["id"] for j in data["jobs"]}
     pending = existing - set(history)
-    if (len(data["jobs"]) > (MAX_SCALED_BATCH if scaled else MAX_BATCH) or data["daily_call_budget"] > (SCALED_BATCH_CALLS if scaled else LEGACY_BATCH_CALLS) or data["enabled"] or not pending
+    if (any(j.get("kind")=="solo_plan" for j in data["jobs"]) and not scaled) or (len(data["jobs"]) > (MAX_SCALED_BATCH if scaled else MAX_BATCH) or data["daily_call_budget"] > (SCALED_BATCH_CALLS if scaled else LEGACY_BATCH_CALLS) or data["enabled"] or not pending
             or not set(history) <= existing
             or any(v.get("status") not in ("REVIEWED", "CANDIDATE_STAGED") for v in history.values())
             or any(j["approved"] for j in data["jobs"] if j["id"] in pending)):
@@ -163,7 +165,7 @@ def stop(root):
         pass
 
 
-def tick(root, runner=None, *, controller_guard=None, independent=False):
+def tick(root, runner=None, *, controller_guard=None, independent=False, selected_job_id=None):
     root = private_dir(root)
     def result(status, calls=0):
         return {"status": status, "model_calls_started": calls, "project_changes": False}
@@ -192,7 +194,7 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
                 or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > (SCALED_BATCH_CALLS if independent else LEGACY_BATCH_CALLS)):
             raise LoopError("Invalid armed batch.")
         history = used_jobs(root)
-        if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT","NEEDS_CLARIFICATION"}) for v in history.values()):
+        if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT","NEEDS_CLARIFICATION","PROVIDER_LIMIT","QUALITY_LIMIT"}) for v in history.values()):
             stop(root)
             return result("NEEDS_INSPECTION")
         if any(v.get("status") == "RUNNING" for v in history.values()):
@@ -201,7 +203,14 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
             return result("BATCH_COMPLETE")
         reserve = sum(v["reservation"] for v in history.values() if v["day"] == now()[:10])
         total = sum(v["reservation"] for v in history.values())
-        next_job = next(j for j in data["jobs"] if j["id"] not in history)
+        pending=[j for j in data["jobs"] if j["id"] not in history]
+        if selected_job_id is not None:
+            if not independent: raise LoopError("Selection requires independent batch.")
+            matches=[j for j in pending if j["id"]==selected_job_id]
+            if len(matches)!=1: raise LoopError("No matching pending job.")
+            next_job=matches[0]
+        else:
+            next_job=pending[0]
         reservation = job_max_calls(next_job)
         if total + reservation > arm_data["max_calls"]:
             raise LoopError("Batch call reservation exhausted.")
@@ -217,8 +226,8 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
             if decode(safe_read(root / ARM, MAX_ARM)) != arm_data:
                 raise LoopError("Schedule record changed.")
         guard()
-        value = choose(root, run=True, runner=runner, outer_guard=guard, managed=controller_guard is not None)
-        if value["status"] == "BLOCKED" or (value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION"} and not independent):
+        value = choose(root, run=True, runner=runner, outer_guard=guard, managed=controller_guard is not None,selected_job_id=selected_job_id)
+        if value["status"] == "BLOCKED" or (value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION","PROVIDER_LIMIT","QUALITY_LIMIT"} and not independent):
             stop(root)
         return value
     except (LoopError, OSError, ValueError, UnicodeError, KeyError, TypeError):
@@ -227,9 +236,9 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
         return {"status": "STOPPED_INSPECT_LEDGER", "project_changes": False}
 
 
-def tick_with_heartbeat(root, runner=None, *, controller_guard=None, independent=False):
+def tick_with_heartbeat(root, runner=None, *, controller_guard=None, independent=False, selected_job_id=None):
     root = private_dir(root)
-    value = tick(root, runner=runner, controller_guard=controller_guard, independent=independent)
+    value = tick(root, runner=runner, controller_guard=controller_guard, independent=independent,selected_job_id=selected_job_id)
     # Redacted scheduler heartbeat. No task, code, paths, or provider output.
     atomic_json(root / HEARTBEAT, dict(value, checked_at=now()))
     # Optional one-way projection; failures never trigger a model retry.

@@ -544,4 +544,144 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
         self.assertEqual(json.loads((target/OUTPUT).read_text())["events"][-1]["status"],"NEEDS_INSPECTION")
 
+    def lane_batch(self):
+        initialize(self.root,12)
+        q=self.base/"lanes"
+        jobs=[]
+        for i,(kind,agent) in enumerate([("plan","codex"),("solo_plan","claude"),("solo_plan","codex")]):
+            path=f"lane{i}.py"
+            (self.project/path).write_text(f"value = {i}\n")
+            jobs.append({"id":f"lane-{i}","task":"Independent sample work","context":[path],"planner":agent,"kind":kind})
+        batch_prepare(q,self.project,jobs,4,scaled=True)
+        approve_batch(self.root,q,12,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,independent=True)
+        return q
+
+    def test_claude_limit_does_not_stop_codex_solo(self):
+        import provider_budget as pb
+        q=self.lane_batch()
+        pb.pause(self.root,"claude","session")
+        calls=[]
+        def mock(agent,prompt,schema):
+            calls.append(agent);return demo_runner(agent,prompt,schema)
+        out=tick(self.root,mock)
+        self.assertEqual(out["status"],"SOLO_PROPOSED")
+        self.assertEqual(out["job_id"],"lane-2")
+        self.assertEqual(out["reserved_by_provider"],{"codex":1,"claude":0})
+        self.assertEqual(calls,["codex"])
+        self.assertEqual(tick(self.root,self.fail)["status"],"WAIT_PROVIDER_BUDGET")
+        self.assertFalse((self.root/STOP).exists())
+        pb.resume(self.root,"claude","session")
+        self.assertEqual(tick(self.root,mock)["status"],"REVIEWED")
+        self.assertEqual(tick(self.root,mock)["status"],"SOLO_PROPOSED")
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+
+    def test_codex_limit_does_not_stop_claude_and_week_stays_paused(self):
+        import provider_budget as pb
+        q=self.lane_batch()
+        pb.pause(self.root,"codex","session","2000-01-01T00:00:00+00:00")
+        pb.pause(self.root,"codex","weekly")
+        self.assertEqual(tick(self.root,demo_runner)["job_id"],"lane-1")
+        self.assertEqual(tick(self.root,self.fail)["status"],"WAIT_PROVIDER_BUDGET")
+        self.assertEqual(tick(self.root,self.fail)["window"],"weekly")
+        pb.resume(self.root,"codex","weekly")
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+        self.assertEqual(tick(self.root,demo_runner)["status"],"SOLO_PROPOSED")
+
+    def test_detected_provider_limit_parks_only_affected_job(self):
+        from duoloop import ProviderQuotaError
+        q=self.lane_batch()
+        calls=[]
+        def mock(agent,prompt,schema):
+            calls.append(agent)
+            if agent=="claude":
+                raise ProviderQuotaError("claude","weekly")
+            return demo_runner(agent,prompt,schema)
+        out=tick(self.root,mock)
+        self.assertEqual(out["status"],"PROVIDER_LIMIT")
+        self.assertEqual(out["provider"],"claude")
+        self.assertEqual(out["reserved_today"],2)
+        self.assertFalse((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,mock)["job_id"],"lane-2")
+        self.assertEqual(tick(self.root,self.fail)["status"],"WAIT_PROVIDER_BUDGET")
+        self.assertEqual(calls,["codex","claude","codex"])
+        self.assertEqual(used_jobs(q)["lane-0"]["status"],"PROVIDER_LIMIT")
+
+    def test_provider_event_mirror_deduplicates_quota_and_wait(self):
+        from duoloop import ProviderQuotaError
+        from controller_mirror import configure,OUTPUT
+        import provider_budget as pb
+        q=self.lane_batch()
+        pb.pause(self.root,"claude","session")
+        self.assertEqual(tick(self.root,demo_runner)["job_id"],"lane-2")
+        target=self.base/"provider-alerts";target.mkdir();configure(self.root,target)
+        self.assertEqual(tick(self.root,self.fail)["status"],"WAIT_PROVIDER_BUDGET")
+        first=json.loads((target/OUTPUT).read_text())
+        self.assertEqual(first["events"][-1]["provider"],"claude")
+        self.assertEqual(first["reserved_by_provider"],{"codex":1,"claude":0})
+        tick(self.root,self.fail)
+        self.assertEqual(json.loads((target/OUTPUT).read_text())["events"],first["events"])
+
+    def test_solo_output_never_staged_or_reviewed(self):
+        q=self.lane_batch()
+        tick(self.root,demo_runner)
+        self.assertEqual(tick(self.root,demo_runner)["status"],"SOLO_PROPOSED")
+        result=json.loads((q/STATE/"lane-1.result.json").read_text())
+        self.assertTrue(result["independent_review_required"])
+        self.assertFalse((q/STATE/"lane-1.candidate").exists())
+        self.assertEqual(used_jobs(q)["lane-1"]["reservation"],1)
+
+    def test_quality_limit_parks_independent_patch_then_next(self):
+        initialize(self.root,12)
+        q=self.base/"quality"
+        (self.project/"second.py").write_text("value = 1\n")
+        jobs=[{"id":"patch-quality","task":"Change sample","kind":"patch","planner":"codex","context":["one.py"]},
+              {"id":"next-quality","task":"Independent plan","planner":"claude","context":["second.py"]}]
+        batch_prepare(q,self.project,jobs,4)
+        approve_batch(self.root,q,12,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,independent=True)
+        def mock(agent,prompt,schema):
+            return {"proposal":json.dumps({"edits":[{"path":"one.py","old":"return 1","new":"return ("}]})}
+        out=tick(self.root,mock)
+        self.assertEqual(out["status"],"QUALITY_LIMIT")
+        self.assertEqual(out["quality_code"],"SYNTAX_REJECTED")
+        self.assertEqual(out["reserved_today"],2)
+        self.assertFalse((self.root/STOP).exists())
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+
+    def test_local_precheck_receives_bounded_correction(self):
+        q=self.queue("quality-revision",rounds=2)
+        initialize(self.root,6);self.add(q)
+        calls=[]
+        def mock(agent,prompt,schema):
+            calls.append(agent)
+            if schema is PROPOSAL_SCHEMA:
+                replacement="return (" if len(calls)==1 else "return 2"
+                return {"proposal":json.dumps({"edits":[{"path":"one.py","old":"return 1","new":replacement}]})}
+            return {"verdict":"APPROVED","findings":[]}
+        out=tick(self.root,mock)
+        self.assertEqual(out["status"],"CANDIDATE_STAGED")
+        self.assertEqual(calls,["codex","codex","claude"])
+        self.assertEqual(out["reserved_today"],4)
+
+    def test_technical_retirement_only_after_verified_failure_no_candidate(self):
+        q=self.independent_batch()
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+        def broken(*args):
+            raise LoopError("codex timed out; no automatic retry.")
+        self.assertEqual(tick(self.root,broken)["status"],"STOPPED_INSPECT_LEDGER")
+        self.assertEqual(used_jobs(q)["independent-1"]["failure_code"],"PROVIDER_TIMEOUT")
+        old=json.loads((q/MANIFEST).read_text())
+        untouched=old["jobs"][2]
+        new=self.base/"restart"
+        jobs=[{**{k:v for k,v in untouched.items() if k not in {"approved","context_sha256","id"}},"id":"untouched-technical"}]
+        batch_prepare(new,self.project,jobs,2)
+        ledger=(q/STATE/LEDGER).read_bytes()
+        with self.assertRaises(LoopError):
+            retire_and_approve(self.root,q,new,16,get_answer=self.fail,interactive=True)
+        out=retire_and_approve(self.root,q,new,16,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,technical=True)
+        self.assertEqual(out["status"],"RETIRED_AND_REGISTERED")
+        self.assertEqual(out["prior_calls_reserved_today"],4)
+        self.assertTrue((q/STOP).exists())
+        self.assertEqual((q/STATE/LEDGER).read_bytes(),ledger)
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],6)
+
 if __name__=="__main__":unittest.main()

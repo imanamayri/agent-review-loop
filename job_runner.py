@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from duoloop import LiveRunner, LoopError, demo_runner, private_context, run_loop, SENSITIVE_TEXT
+from duoloop import LiveRunner, LoopError, ProviderQuotaError, JobQualityError, failure_code, demo_runner, private_context, run_loop, run_solo_plan, SENSITIVE_TEXT
 
 
 JOB_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -204,13 +204,16 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
     }, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     if args.live and args.daily_call_budget is None:
         raise LoopError("Explicit daily call budget required; no model calls started.")
-    # Validate both CLIs before acquiring the real execution reservation.
-    actual_runner = runner or (LiveRunner(args.timeout, args.claude_model, args.codex_model)
+    if args.kind=="solo_plan" and args.rounds!=1:
+        raise LoopError("Solo plans have one explicitly approved call.")
+    # Validate only required CLIs, never require the other provider for solo work.
+    agents=(args.planner,) if args.kind=="solo_plan" else ("claude","codex")
+    actual_runner = runner or (LiveRunner(args.timeout, args.claude_model, args.codex_model,agents=agents)
                                if args.live else demo_runner)
     with Ledger(args.state_dir, args.status_dir) as ledger:
         if guard is not None:
             guard()
-        record = ledger.claim(args.job_id, fingerprint, 2 * args.rounds if args.live else 0,
+        record = ledger.claim(args.job_id, fingerprint, (1 if args.kind=="solo_plan" else 2 * args.rounds) if args.live else 0,
                               args.daily_call_budget if args.daily_call_budget is not None else 0)
         def logged(agent, prompt, schema):
             if guard is not None:
@@ -218,7 +221,9 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
             ledger.phase(record, agent, args.live)
             return actual_runner(agent, prompt, schema)
         try:
-            if getattr(args, "stage_candidate", False):
+            if args.kind=="solo_plan":
+                result=run_solo_plan(args.task,context,logged,args.planner)
+            elif getattr(args, "stage_candidate", False):
                 from structured_patch import run_structured_patch
                 result = run_structured_patch(args.task, context, args.rounds, logged, args.planner)
             else:
@@ -256,10 +261,32 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
             return {"job_id": args.job_id, "status": result["status"],
                     "model_calls_started": record["model_calls_started"],
                     "private_result": str(output), "project_changes": False}
+        except JobQualityError as error:
+            if source_digest(private_context(project,args.context))!=context_hash:
+                ledger.finish(record,"FAILED")
+                raise LoopError("Selected context changed during validation.")
+            try:
+                if guard is not None: guard()
+            except Exception as cause:
+                record["failure_code"]=failure_code(cause);ledger.finish(record,"FAILED");raise
+            result={"job_id":args.job_id,"status":"QUALITY_LIMIT","quality_code":error.code,"models_called":record["model_calls_started"],"project_changes":False,"human_approval_required":True}
+            atomic_json(ledger.root/(args.job_id+".result.json"),result)
+            ledger.finish(record,"QUALITY_LIMIT")
+            return {"job_id":args.job_id,"status":"QUALITY_LIMIT","model_calls_started":record["model_calls_started"],"project_changes":False}
+        except ProviderQuotaError as error:
+            # Keep the original reservation and never replay an uncertain call.
+            result={"job_id":args.job_id,"status":"PROVIDER_LIMIT","provider":error.provider,
+                    "window":error.window,"reset_at":error.reset_at,"models_called":record["model_calls_started"],
+                    "project_changes":False}
+            atomic_json(ledger.root/(args.job_id+".result.json"),result)
+            ledger.finish(record,"PROVIDER_LIMIT")
+            return {"job_id":args.job_id,"status":"PROVIDER_LIMIT","provider":error.provider,
+                    "window":error.window,"reset_at":error.reset_at,"model_calls_started":record["model_calls_started"],"project_changes":False}
         except KeyboardInterrupt:
             ledger.finish(record, "INTERRUPTED")
             raise
-        except Exception:
+        except Exception as error:
+            record["failure_code"]=failure_code(error)
             ledger.finish(record, "FAILED")
             raise
 

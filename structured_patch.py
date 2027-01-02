@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Turn bounded exact replacement proposals into deterministic Git diffs."""
+import ast
 import difflib
 import hashlib
 import json
 from pathlib import PurePosixPath
 
-from duoloop import (LoopError, MAX_OUTPUT, PROPOSAL_SCHEMA, REVIEW_SCHEMA,
+from duoloop import (LoopError, JobQualityError, MAX_OUTPUT, PROPOSAL_SCHEMA, REVIEW_SCHEMA,
                      SENSITIVE_TEXT, checked_json, prompt_for, reject_duplicate_keys)
-from staging import MAX_PATCH, PATH_RE
+from staging import MAX_PATCH, PATH_RE, syntax_check_node
 
 MAX_EDITS = 8
 
@@ -47,14 +48,16 @@ def compile_edits(context, raw):
                 or ".." in PurePosixPath(path).parts or not safe_text(old) or not safe_text(new)
                 or not old or old == new):
             raise LoopError("Unsafe, unselected, or empty edit.")
+    for edit in data["edits"]:
+        path,old,new=edit["path"],edit["old"],edit["new"]
         text = original[path]
         start = text.find(old)
         if start < 0 or text.find(old, start+1) >= 0:
-            raise LoopError("Old anchor must occur exactly once in the original snapshot.")
+            raise JobQualityError("ANCHOR_MISMATCH")
         end = start+len(old)
         items = ranges.setdefault(path, [])
         if any(start < b and a < end for a,b,_ in items):
-            raise LoopError("Replacement anchors overlap.")
+            raise JobQualityError("OVERLAPPING_EDIT")
         items.append((start,end,new))
     patches = []
     for path in sorted(ranges):
@@ -65,6 +68,11 @@ def compile_edits(context, raw):
         if (not before.endswith("\n") or not after.endswith("\n") or before == after
                 or not safe_text(before) or not safe_text(after) or not after.strip()):
             raise LoopError("Only nonempty, LF-terminated text changes are supported.")
+        if path.endswith(".py"):
+            try: ast.parse(after)
+            except SyntaxError as e: raise JobQualityError("SYNTAX_REJECTED") from e
+        elif PurePosixPath(path).suffix in {".ts",".mjs"}:
+            syntax_check_node(path,after)
         diff = "".join(difflib.unified_diff(lines(before), lines(after),
                         fromfile="a/"+path, tofile="b/"+path))
         if not diff:
@@ -81,6 +89,9 @@ def run_structured_patch(task, context, rounds, runner, planner="claude"):
         raise LoopError("Structured candidate requires one or two approved review rounds.")
     reviewer = "codex" if planner == "claude" else "claude"
     history, patch, findings = [], "", []
+    quality_code=None
+    calls=0
+    precheck_failures=0
     for index in range(1, rounds+1):
         inputs = {"task": task, "selected_context": context, "previous_diff": patch, "review_findings": findings}
         prompt = (
@@ -94,7 +105,17 @@ def run_structured_patch(task, context, rounds, runner, planner="claude"):
             'do not claim tests were run. If a valid edit is impossible, stop rather than invent context.\nINPUT DATA:\n'
             + json.dumps(inputs, ensure_ascii=False))
         proposed = checked_json(json.dumps(runner(planner,prompt,PROPOSAL_SCHEMA)), PROPOSAL_SCHEMA)["proposal"]
-        patch = compile_edits(context, proposed)
+        calls+=1
+        try:
+            patch=compile_edits(context,proposed)
+        except JobQualityError as error:
+            quality_code=error.code
+            precheck_failures+=1
+            findings=["The prior proposal failed a local pre-review check: "+error.code+". Return corrected exact replacements."]
+            if index==rounds:
+                return {"status":"QUALITY_LIMIT","quality_code":quality_code,"history":history,"models_called":calls,"project_changes":False,"human_approval_required":True}
+            continue
+        calls+=1
         review = checked_json(json.dumps(runner(reviewer,prompt_for(task,"patch",context,patch,[],True),REVIEW_SCHEMA)), REVIEW_SCHEMA)
         if any(SENSITIVE_TEXT.search(f) for f in review["findings"]):
             raise LoopError("Potential secret in review findings.")
@@ -104,5 +125,7 @@ def run_structured_patch(task, context, rounds, runner, planner="claude"):
             break
     last=history[-1]["verdict"]
     status={"APPROVED":"REVIEWED","REVISE":"ROUND_LIMIT","CLARIFY":"NEEDS_CLARIFICATION","BLOCKED":"BLOCKED"}[last]
-    return {"status":status,"proposal":patch,"history":history,"models_called":2*len(history),
+    if quality_code and status=="ROUND_LIMIT":
+        return {"status":"QUALITY_LIMIT","quality_code":quality_code,"history":history,"models_called":calls,"project_changes":False,"human_approval_required":True}
+    return {"status":status,"proposal":patch,"history":history,"models_called":calls,"precheck_failures":precheck_failures,
             "project_changes":False,"human_approval_required":True,"structured_patch":True}

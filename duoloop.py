@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Duoloop: bounded, text-only Claude/Codex review; no code execution or edits."""
 import argparse
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,100 @@ SENSITIVE_TEXT = re.compile(
 
 class LoopError(Exception):
     pass
+
+
+QUALITY_CODES={"ANCHOR_MISMATCH","OVERLAPPING_EDIT","SYNTAX_REJECTED"}
+FAILURE_CODES={"PROVIDER_TIMEOUT","CLI_EXIT","INVALID_MODEL_OUTPUT","SOURCE_CHANGED",
+               "SCOPE_OR_SECRET_REJECTED","IO_FAILURE","UNKNOWN_LOCAL_FAILURE"}
+
+class JobQualityError(LoopError):
+    def __init__(self,code):
+        if code not in QUALITY_CODES:
+            raise LoopError("Invalid quality error category.")
+        self.code=code
+        super().__init__(code)
+
+def failure_code(error):
+    # Only emit fixed labels. Never project raw exceptions/provider text.
+    if isinstance(error,OSError):
+        return "IO_FAILURE"
+    msg=str(error).lower()
+    if "timed out" in msg:
+        return "PROVIDER_TIMEOUT" if msg.startswith(("codex","claude")) else "UNKNOWN_LOCAL_FAILURE"
+    if msg.startswith(("claude exited with status","codex exited with status")):
+        return "CLI_EXIT"
+    if "source" in msg and "changed" in msg or "context" in msg and ("changed" in msg or "differs" in msg):
+        return "SOURCE_CHANGED"
+    if "secret" in msg or "scope" in msg or "unselected" in msg:
+        return "SCOPE_OR_SECRET_REJECTED"
+    if any(x in msg for x in ("invalid json","not strict json","result envelope","invalid codex final result","unexpected fields","invalid review verdict")):
+        return "INVALID_MODEL_OUTPUT"
+    return "UNKNOWN_LOCAL_FAILURE"
+
+
+class ProviderQuotaError(LoopError):
+    """Only explicit provider-reported limits; not arbitrary API errors."""
+    def __init__(self,provider,window="unknown",reset_at=None):
+        super().__init__("Provider usage limit; do not retry automatically.")
+        self.provider=provider
+        self.window=window
+        self.reset_at=reset_at
+
+
+def exact_reset(value):
+    try:
+        if type(value) is int:
+            date=dt.datetime.fromtimestamp(value,dt.timezone.utc)
+        elif isinstance(value,str) and len(value)<=40:
+            date=dt.datetime.fromisoformat(value)
+            if date.tzinfo is None:
+                return None
+        else:
+            return None
+        now=dt.datetime.now(dt.timezone.utc)
+        if not now<date<=now+dt.timedelta(days=14):
+            return None
+        return date.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+    except (OSError,ValueError,OverflowError,TypeError):
+        return None
+
+
+def quota_error(agent,raw,returncode):
+    """Recognize narrowly scoped official CLI error envelopes, never drafts."""
+    try:
+        if agent=="claude":
+            e=json.loads(raw)
+            if not isinstance(e,dict) or e.get("is_error") is not True:
+                return None
+            message=e.get("result")
+            if not isinstance(message,str):
+                return None
+            m=re.match(r"^You['’]ve hit your (session|weekly|Opus|Sonnet) limit(?:\s*[·.]|$)",message)
+            if not m:
+                return None
+            window={"session":"session","weekly":"weekly","Opus":"model","Sonnet":"model"}[m.group(1)]
+            info=e.get("rate_limit_info")
+            at=exact_reset(info.get("resets_at")) if isinstance(info,dict) else None
+            return ProviderQuotaError(agent,window,at)
+        if agent=="codex" and returncode:
+            for line in raw.splitlines():
+                try: e=json.loads(line)
+                except (ValueError,TypeError): continue
+                if not isinstance(e,dict) or e.get("type")!="turn.failed":
+                    continue
+                error=e.get("error")
+                if not isinstance(error,dict):
+                    continue
+                msg=error.get("message","")
+                if (error.get("code")!="usage_limit_reached" and error.get("type")!="usage_limit_reached"
+                        and not (isinstance(msg,str) and re.match(r"^You['’]ve hit your usage limit(?:[. ]|$)",msg))):
+                    continue
+                minutes=error.get("limit_window_minutes")
+                window="session" if minutes==300 else "weekly" if minutes==10080 else "unknown"
+                return ProviderQuotaError(agent,window,exact_reset(error.get("resets_at")))
+    except (ValueError,TypeError,AttributeError,RecursionError):
+        pass
+    return None
 
 
 def private_context(root, selected):
@@ -149,7 +244,7 @@ def make_command(agent, executable, scratch, model=None):
         return cmd
     # Read-only sandbox plus no shell tool, applications, hooks, plugins,
     # MCP servers, web search, user config/rules or durable session.
-    cmd = [executable, "exec", "--ephemeral", "--sandbox", "read-only",
+    cmd = [executable, "exec", "--json", "--ephemeral", "--sandbox", "read-only",
            "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
            "--disable", "shell_tool", "--disable", "apps", "--disable", "plugins",
            "--disable", "hooks", "-c", 'approval_policy="never"',
@@ -181,13 +276,15 @@ def terminate(proc):
 
 
 class LiveRunner:
-    def __init__(self, timeout, claude_model=None, codex_model=None):
+    def __init__(self, timeout, claude_model=None, codex_model=None, *, agents=("claude","codex")):
         if os.name != "posix":
             raise LoopError("Live mode currently supports macOS/Linux only.")
         self.timeout = timeout
         self.models = {"claude": claude_model, "codex": codex_model}
         self.executables = {}
-        for agent in ("claude", "codex"):
+        if not agents or not set(agents)<={"claude","codex"}:
+            raise LoopError("Invalid local agent selection.")
+        for agent in agents:
             exe = shutil.which(agent)
             if not exe:
                 raise LoopError(f"{agent} CLI not found; install/sign in with its official app.")
@@ -219,6 +316,11 @@ class LiveRunner:
                         time.sleep(0.1)
                 finally:
                     terminate(proc)
+                if os.fstat(stdout.fileno()).st_size <= MAX_CAPTURE:
+                    stdout.seek(0)
+                    quota=quota_error(agent,stdout.read(MAX_CAPTURE+1),proc.returncode)
+                    if quota is not None:
+                        raise quota
                 if proc.returncode:
                     raise LoopError(f"{agent} exited with status {proc.returncode}; stopped. "
                                     "Check CLI version/sign-in and available quota locally.")
@@ -286,6 +388,17 @@ def run_loop(task, kind, context, rounds, runner, planner="claude"):
     return {"status": status, "proposal": proposal, "history": history,
             "models_called": 2 * len(history), "project_changes": False,
             "human_approval_required": True}
+
+
+def run_solo_plan(task,context,runner,planner):
+    # Explicit read-only independent research/plan. Never present it as
+    # reviewed or execute any proposed commands.
+    proposal=checked_json(json.dumps(runner(planner,prompt_for(task,"plan",context,"",[],False),PROPOSAL_SCHEMA)),PROPOSAL_SCHEMA)["proposal"]
+    if SENSITIVE_TEXT.search(proposal):
+        raise LoopError("Potential secret in solo output.")
+    return {"status":"SOLO_PROPOSED","proposal":proposal,"history":[],
+            "models_called":1,"project_changes":False,"human_approval_required":True,
+            "independent_review_required":True}
 
 
 def demo_runner(agent, prompt, schema):

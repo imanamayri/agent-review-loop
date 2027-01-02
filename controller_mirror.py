@@ -8,17 +8,18 @@ from pathlib import Path
 import stat
 import sys
 
-from duoloop import LoopError, safe_question
+from duoloop import LoopError, safe_question, QUALITY_CODES, FAILURE_CODES
 from job_runner import atomic_json, now, JOB_ID, MAX_LEDGER_BYTES
 from queue_runner import private_dir, safe_read, decode, STOP, STATE
+import provider_budget as pb
 
 CONFIG="controller-mirror.json"
 EVENTS="controller-events.json"
 OUTPUT="DUOLOOP_CONTROLLER.json"
 MAX_BYTES=128000
 STOPS={"BLOCKED","NEEDS_INSPECTION","STOPPED_INSPECT_LEDGER","ROUND_LIMIT","NEEDS_CLARIFICATION",
-       "WAIT_DAILY_BUDGET","PAUSED","OCCUPIED_OR_INTERRUPTED","FAILED","INTERRUPTED"}
-STATES=STOPS|{"IDLE","REVIEWED","CANDIDATE_STAGED","EXPIRED","BATCH_COMPLETE"}
+       "WAIT_DAILY_BUDGET","WAIT_PROVIDER_BUDGET","PROVIDER_LIMIT","QUALITY_LIMIT","PAUSED","OCCUPIED_OR_INTERRUPTED","FAILED","INTERRUPTED"}
+STATES=STOPS|{"IDLE","REVIEWED","CANDIDATE_STAGED","SOLO_PROPOSED","EXPIRED","BATCH_COMPLETE"}
 
 def sha(raw): return hashlib.sha256(raw).hexdigest()
 
@@ -31,13 +32,19 @@ def events(root):
         raise LoopError("Invalid local event history.")
     seen=set()
     for e in value:
-        if (not isinstance(e,dict) or set(e) not in ({"event_id","status","at","job_id"},{"event_id","status","at","job_id","question"})
+        if (not isinstance(e,dict) or not {"event_id","status","at","job_id"}<=set(e) or not set(e)<={"event_id","status","at","job_id","question","provider","window","reset_at","observed_at","quality_code","failure_code"}
                 or not isinstance(e["event_id"],str) or len(e["event_id"])!=64
                 or any(c not in "0123456789abcdef" for c in e["event_id"]) or e["event_id"] in seen
                 or e["status"] not in STOPS or not isinstance(e["at"],str) or len(e["at"])>40
                 or (e["job_id"] is not None and (not isinstance(e["job_id"],str) or not JOB_ID.fullmatch(e["job_id"])))
                 or ("question" in e and (e["status"]!="NEEDS_CLARIFICATION" or not safe_question(e["question"])))):
             raise LoopError("Invalid event record.")
+        if "quality_code" in e and e["quality_code"] not in QUALITY_CODES: raise LoopError("Unknown quality category.")
+        if "failure_code" in e and e["failure_code"] not in FAILURE_CODES: raise LoopError("Unknown failure category.")
+        if "provider" in e:
+            if e["status"] not in {"WAIT_PROVIDER_BUDGET","PROVIDER_LIMIT"} or e["provider"] not in pb.PROVIDERS or e.get("window") not in pb.WINDOWS:
+                raise LoopError("Invalid provider event.")
+            pb.reset(e.get("reset_at"));pb.aware(e.get("observed_at"))
         seen.add(e["event_id"])
     return value
 
@@ -52,6 +59,11 @@ def record(root,value,question=None):
             raise LoopError("Invalid local stop marker.")
         marker=(root/STOP).stat()
         key=f"stop:{marker.st_ino}:{marker.st_mtime_ns}"
+    elif value["status"] in {"WAIT_PROVIDER_BUDGET","PROVIDER_LIMIT"}:
+        if value.get("provider") not in pb.PROVIDERS or value.get("window") not in pb.WINDOWS:
+            raise LoopError("Invalid provider event.")
+        pb.reset(value.get("reset_at"));pb.aware(value.get("observed_at"))
+        key=f"provider:{value['provider']}:{value['window']}:{value['observed_at']}"
     elif value["status"]=="WAIT_DAILY_BUDGET":
         key=f"budget:{value['checked_at'][:10]}"
     elif job:
@@ -63,6 +75,12 @@ def record(root,value,question=None):
     if any(e["event_id"]==digest for e in previous):
         return
     event={"event_id":digest,"status":value["status"],"at":value["checked_at"],"job_id":job}
+    for k,allowed in (("quality_code",QUALITY_CODES),("failure_code",FAILURE_CODES)):
+        if k in value:
+            if value[k] not in allowed: raise LoopError("Unknown diagnostic category.")
+            event[k]=value[k]
+    if value.get("provider") is not None:
+        for k in ("provider","window","reset_at","observed_at"): event[k]=value[k]
     if value["status"]=="NEEDS_CLARIFICATION" and safe_question(question):
         event["question"]=question
     # Retain the latest 100 distinct events; capacity is well above the
@@ -97,6 +115,19 @@ def project(root,include_questions=False):
         if not isinstance(hb["job_id"],str) or not JOB_ID.fullmatch(hb["job_id"]):
             raise LoopError("Invalid heartbeat ID.")
         out["job_id"]=hb["job_id"]
+    if "reserved_by_provider" in hb:
+        counts=hb["reserved_by_provider"]
+        if not isinstance(counts,dict) or set(counts)!=pb.PROVIDERS or any(type(v) is not int or not 0<=v<=100 for v in counts.values()):
+            raise LoopError("Invalid provider accounting.")
+        out["reserved_by_provider"]=counts
+    for k,allowed in (("quality_code",QUALITY_CODES),("failure_code",FAILURE_CODES)):
+        if k in hb:
+            if hb[k] not in allowed: raise LoopError("Invalid diagnostic category.")
+            out[k]=hb[k]
+    if "provider" in hb:
+        if hb["provider"] not in pb.PROVIDERS or hb.get("window") not in pb.WINDOWS: raise LoopError("Invalid provider heartbeat.")
+        pb.reset(hb.get("reset_at"));pb.aware(hb.get("observed_at"))
+        for k in ("provider","window","reset_at","observed_at"): out[k]=hb[k]
     out["events"]=[{k:v for k,v in e.items() if k!="question" or include_questions} for e in events(root)]
     return out
 

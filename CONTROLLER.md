@@ -167,3 +167,43 @@ archived only after the new registry is fully verified. This is not a way
 to override a rights or security rejection. The owner must confirm unrelated
 new jobs are safe to start. If the operation is interrupted, inspect without
 retrying or deleting history.
+
+## Independent provider lanes and quota windows
+
+An explicitly independent controller batch may include `"kind":"solo_plan"`
+with `"planner":"claude"` or `"planner":"codex"` and one reserved call.
+The outcome is SOLO_PROPOSED, an unreviewed read-only plan, not an approved
+patch, live feature, or execution. Paired plan/patch jobs still require both
+providers. The registry counts aggregate reservations and separately
+attributes each reservation to the correct provider (including historical
+paired jobs); these are **local reservation counts**, not provider tokens
+or actual subscription percentages.
+
+Each provider has separate session, weekly, model, and unknown pause records.
+A detected, narrowly recognized CLI subscription-limit failure parks the
+affected job, retains all reservations and pauses only that provider/window.
+Independent eligible jobs with the other provider continue in their original
+approved scope. Pending jobs resume when every recorded pause window for their
+required providers has expired. Use a provider's exact reset timestamp when
+the CLI makes it available; if no reliable timestamp is returned, the pause
+is indefinite until explicitly confirmed. Do not guess reset times or buy
+credits; no unsupported or private quota endpoint is called. Unknown errors
+remain technical failures rather than being misclassified as budget limits.
+
+The owner may enter a verified timezone-aware provider reset using
+`controller.py --controller-dir <controller> pause-provider --provider claude --window session --until <ISO-TIMESTAMP-WITH-OFFSET>`.
+The analogous weekly window is distinct. An indefinite pause may be lifted
+with an exact interactive local `resume-provider` confirmation only when
+the provider allowance is actually available. These commands neither set
+provider billing limits nor increase the aggregate controller cap.
+
+The patch compiler now performs fixed syntax-only checks before sending the
+candidate to review and can use a reserved second round to fix safe anchor
+or syntax mistakes. If the ordinary quality limit is reached, park that
+candidate without applying or executing it. Scope/secret violations and
+unexpected technical errors still stop globally. Technical failure events
+include only a fixed diagnostic label, not raw private exception text. The
+older technical-stop retirement requires verified local event evidence, no
+partial candidate, unchanged original source snapshots and a fresh explicit
+owner approval for untouched independent jobs, never a retry of the unknown
+failure.
