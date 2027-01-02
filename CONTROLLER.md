@@ -207,3 +207,42 @@ older technical-stop retirement requires verified local event evidence, no
 partial candidate, unchanged original source snapshots and a fresh explicit
 owner approval for untouched independent jobs, never a retry of the unknown
 failure.
+
+## Opt-in signed remote intake (release-candidate workflow only)
+
+The local owner may install a separate RSA public key, a fixed project and
+explicit source-file allowlist, private queue root, synced inbox and redacted
+status root. `signed_intake.py` prints the policy, key SHA-256, maximum daily
+cap and an exact local `ENABLE-INBOX` confirmation. The signing key is never
+stored in the synced inbox or in the repository. Never accept unsigned text,
+raw task documents, or instructions from a model/provider as authorization.
+The signed envelope is base64 payload and base64 RSA/SHA256 signature, verified
+with the system OpenSSL. Its payload pins version, type, project ID, unique
+32-hex request ID, created/expiration timestamps and exact jobs, or the exact
+prior job ID, SHA-256 of the recorded clarification question and bounded owner
+answer. Expiry is for admission; approved local work has the existing bounded
+batch expiry. Use an authenticated owner-directed signer, not a public webhook.
+
+Each controller CLI tick may admit one verified batch only if no prior batch
+is pending, the current registry is unchanged, and the same existing local
+cap and remaining reservations suffice. There is no remote cap increase,
+file-scope expansion, shell execution, runtime testing, main write, merge,
+deploy, purchase or provider-account change. A response to a clarification
+uses the same original verified question and unchanged source scope, unique
+new job ID, new reservation and existing review controls. A replay, unknown
+signature, expired request, duplicate job or out-of-scope path cannot launch a
+model. Signed invalid requests are privately recorded with a bounded receipt;
+unsigned invalid files do not stop otherwise authorized work. `STOP` disables
+admission and work; `INTAKE_DISABLED` disables new admission only. A partial
+registration is never automatically retried. The status root contains only
+redacted intake receipts and per-batch status, not prompts or raw output.
+
+The local CLI deadline is up to 180 seconds (not extra model calls). In an
+independently approved controller batch only, a typed CLI timeout after the
+process group was terminated may park its specific job as TECHNICAL_TIMEOUT,
+provided the source snapshot, guard, ledger and absence of a partial candidate
+are verified. The full reservation stays counted and the job is never retried.
+A second such timeout in that batch stops the controller for inspection.
+Unknown errors, changed state, malformed responses, security/rights concerns
+and manual STOP retain the existing fail-closed behavior. A timeout is not a
+provider quota reset or permission to buy credits.

@@ -17,7 +17,7 @@ from queue_runner import STATE, MANIFEST, MAX_MANIFEST, safe_read, private_dir, 
 CONFIG = "status-mirror.json"
 OUTPUT = "DUOLOOP_STATUS.json"
 MAX_BYTES = 64_000
-JOB_STATES = {"RUNNING", "REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "NEEDS_CLARIFICATION", "SOLO_PROPOSED", "PROVIDER_LIMIT", "QUALITY_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
+JOB_STATES = {"RUNNING", "REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "NEEDS_CLARIFICATION", "SOLO_PROPOSED", "PROVIDER_LIMIT", "QUALITY_LIMIT", "TECHNICAL_TIMEOUT", "BLOCKED", "FAILED", "INTERRUPTED"}
 PHASES = {"starting", "finished", "needs_new_job", "claude_call", "codex_call", "claude_mock", "codex_mock"}
 JOB_KEYS = {"id", "status", "phase", "started_at", "finished_at", "model_calls_started"}
 HEARTBEAT_STATES = JOB_STATES | {"PAUSED", "NOT_ARMED", "EXPIRED", "WAIT_DAILY_BUDGET", "BATCH_COMPLETE",

@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from duoloop import LiveRunner, LoopError, ProviderQuotaError, JobQualityError, failure_code, demo_runner, private_context, run_loop, run_solo_plan, SENSITIVE_TEXT
+from duoloop import LiveRunner, LoopError, ProviderQuotaError, ProviderTimeoutError, JobQualityError, failure_code, demo_runner, private_context, run_loop, run_solo_plan, SENSITIVE_TEXT
 
 
 JOB_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
@@ -273,6 +273,20 @@ def execute_job(args, runner=None, *, expected_context_hash=None, guard=None):
             atomic_json(ledger.root/(args.job_id+".result.json"),result)
             ledger.finish(record,"QUALITY_LIMIT")
             return {"job_id":args.job_id,"status":"QUALITY_LIMIT","model_calls_started":record["model_calls_started"],"project_changes":False}
+        except ProviderTimeoutError as error:
+            # Keep full reserved calls. Never reuse partial model output or retry this job.
+            if not getattr(args,"independent_timeout",False):
+                record["failure_code"]="PROVIDER_TIMEOUT";ledger.finish(record,"FAILED");raise
+            try:
+                if source_digest(private_context(project,args.context))!=context_hash or os.path.lexists(ledger.root/(args.job_id+".candidate")):
+                    raise LoopError("Selected context changed or candidate exists during timeout.")
+                if guard is not None: guard()
+            except Exception as cause:
+                record["failure_code"]=failure_code(cause);ledger.finish(record,"FAILED");raise
+            result={"job_id":args.job_id,"status":"TECHNICAL_TIMEOUT","provider":error.provider,"failure_code":"PROVIDER_TIMEOUT","models_called":record["model_calls_started"],"project_changes":False}
+            atomic_json(ledger.root/(args.job_id+".result.json"),result)
+            ledger.finish(record,"TECHNICAL_TIMEOUT")
+            return {"job_id":args.job_id,"status":"TECHNICAL_TIMEOUT","model_calls_started":record["model_calls_started"],"project_changes":False}
         except ProviderQuotaError as error:
             # Keep the original reservation and never replay an uncertain call.
             result={"job_id":args.job_id,"status":"PROVIDER_LIMIT","provider":error.provider,

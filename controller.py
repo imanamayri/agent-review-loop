@@ -26,7 +26,7 @@ HEARTBEAT = "CONTROLLER_STATUS.json"
 MAX_REGISTRY = 128000
 MAX_QUEUES = 100
 MAX_GLOBAL_CALLS = 48
-TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "NEEDS_CLARIFICATION", "SOLO_PROPOSED", "PROVIDER_LIMIT", "QUALITY_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
+TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "NEEDS_CLARIFICATION", "SOLO_PROPOSED", "PROVIDER_LIMIT", "QUALITY_LIMIT", "TECHNICAL_TIMEOUT", "BLOCKED", "FAILED", "INTERRUPTED"}
 OK = {"REVIEWED", "CANDIDATE_STAGED", "SOLO_PROPOSED"}
 ACTIVE = {"active", "active_independent"}
 
@@ -159,10 +159,26 @@ def verify_quality_limit(q,j,record):
     return result
 
 
+def verify_timeout(q,j,record):
+    state=private_dir(q/STATE)
+    result=decode(safe_read(state/(j["id"]+".result.json"),MAX_LEDGER_BYTES))
+    if (not isinstance(result,dict) or set(result)!={"job_id","status","provider","failure_code","models_called","project_changes"}
+            or result["job_id"]!=j["id"] or result["status"]!="TECHNICAL_TIMEOUT" or result["provider"] not in pb.needed(j)
+            or result["failure_code"]!="PROVIDER_TIMEOUT" or result["project_changes"] is not False
+            or result["models_called"]!=record["model_calls_started"] or record["reservation"]!=job_max_calls(j)
+            or not 1<=record["model_calls_started"]<=record["reservation"] or record["phase"]!="finished"
+            or os.path.lexists(state/(j["id"]+".candidate"))):
+        raise LoopError("Invalid technical-timeout outcome.")
+    return result
+
+
 def check_rejections(e,q,data,history):
     for j in data["jobs"]:
         record=history.get(j["id"])
         if record is None or record.get("status") in OK:
+            continue
+        if record.get("status")=="TECHNICAL_TIMEOUT" and e["mode"]=="active_independent":
+            verify_timeout(q,j,record)
             continue
         if record.get("status")=="QUALITY_LIMIT" and e["mode"]=="active_independent":
             verify_quality_limit(q,j,record)
@@ -308,7 +324,7 @@ def register(root, path, get_answer=None, interactive=None):
     return {"status":"REGISTERED","model_calls_started":0}
 
 
-def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=None, *, independent=False):
+def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=None, *, independent=False, expected_registry=None):
     """One explicit local approval for a disabled batch and global cap.
     
     This never starts a call itself. The dispatcher alone executes the newly
@@ -323,6 +339,8 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
     root=private_dir(root)
     with lock(root):
         old,r=registry(root)
+        if expected_registry is not None and (old != expected_registry or new_cap != r["daily_call_budget"]):
+            raise LoopError("Signed intake cannot change the approved registry or daily cap.")
         if os.path.lexists(root/STOP) or len(r["queues"]) >= MAX_QUEUES:
             raise LoopError("Controller stopped or registry full.")
         facts,records,ids=inspect(root,r)
@@ -511,7 +529,7 @@ def retire_and_approve(root, stopped_path, new_path, new_cap, hours=8,
         failed_status="FAILED" if technical else "BLOCKED"
         blocked=[j for j in old_data["jobs"] if h.get(j["id"],{}).get("status")==failed_status]
         pending=[j for j in old_data["jobs"] if j["id"] not in h]
-        if len(blocked)!=1 or any(v["status"] not in OK|{"ROUND_LIMIT","NEEDS_CLARIFICATION","PROVIDER_LIMIT","QUALITY_LIMIT",failed_status} for v in h.values()):
+        if len(blocked)!=1 or any(v["status"] not in OK|{"ROUND_LIMIT","NEEDS_CLARIFICATION","PROVIDER_LIMIT","QUALITY_LIMIT","TECHNICAL_TIMEOUT",failed_status} for v in h.values()):
             raise LoopError("Unexpected stopped history; manual inspection required.")
         failed=blocked[0]
         heartbeat_raw=safe_read(stopped/"SCHEDULER_STATUS.json",32000)
@@ -531,6 +549,8 @@ def retire_and_approve(root, stopped_path, new_path, new_cap, hours=8,
                 verify_provider_limit(stopped,j,h[j["id"]])
             elif h.get(j["id"],{}).get("status")=="QUALITY_LIMIT":
                 verify_quality_limit(stopped,j,h[j["id"]])
+            elif h.get(j["id"],{}).get("status")=="TECHNICAL_TIMEOUT":
+                verify_timeout(stopped,j,h[j["id"]])
         state=private_dir(stopped/STATE)
         result_path=state/(failed["id"]+".result.json")
         result_raw=safe_read(result_path,MAX_LEDGER_BYTES) if os.path.lexists(result_path) else b""
@@ -704,10 +724,15 @@ def tick(root, runner=None):
                     result=verify_provider_limit(q,j,after[j["id"]])
                     pause=pb.pause(root,result["provider"],result["window"],result["reset_at"],"provider_limit")
                     provider_event={"provider":result["provider"],"window":result["window"],"reset_at":pause["reset_at"],"observed_at":pause["observed_at"]}
-                elif value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION","QUALITY_LIMIT"} and independent:
+                elif value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION","QUALITY_LIMIT","TECHNICAL_TIMEOUT"} and independent:
                     if os.path.lexists(root/STOP) or os.path.lexists(q/STOP):
                         raise LoopError("Stop requested during rejection.")
                     check_rejections(e,q,data,after)
+                    if value["status"]=="TECHNICAL_TIMEOUT":
+                        verify_timeout(q,j,after[j["id"]])
+                        provider_event["failure_code"]="PROVIDER_TIMEOUT"
+                        # One isolated timeout may park its job; recurring timeout in the same batch stops all.
+                        if sum(v.get("status")=="TECHNICAL_TIMEOUT" for v in after.values())>=2: stop(root)
                 elif value["status"] not in OK | {"WAIT_DAILY_BUDGET","EXPIRED","BATCH_COMPLETE"}:
                     stop(root)
                 question=None
@@ -801,6 +826,8 @@ def main(argv=None):
                 else:
                     pb.resume(root,args.provider,args.window);result={"status":"PROVIDER_RESUMED"}
         elif args.cmd=="tick":
+            from signed_intake import process as process_inbox
+            process_inbox(root)
             result=tick(root)
         elif args.cmd=="stop":
             stop(private_dir(root));result={"status":"PAUSED"}

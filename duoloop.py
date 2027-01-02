@@ -75,6 +75,14 @@ def failure_code(error):
     return "UNKNOWN_LOCAL_FAILURE"
 
 
+class ProviderTimeoutError(LoopError):
+    """The isolated CLI was killed after its actual deadline; not a quota signal."""
+    def __init__(self,provider):
+        if provider not in ("claude","codex"): raise LoopError("Invalid timeout provider.")
+        self.provider=provider
+        super().__init__(f"{provider} timed out; no automatic retry.")
+
+
 class ProviderQuotaError(LoopError):
     """Only explicit provider-reported limits; not arbitrary API errors."""
     def __init__(self,provider,window="unknown",reset_at=None):
@@ -309,7 +317,7 @@ class LiveRunner:
                 try:
                     while proc.poll() is None:
                         if time.monotonic() >= deadline:
-                            raise LoopError(f"{agent} timed out; no automatic retry.")
+                            raise ProviderTimeoutError(agent)
                         if (os.fstat(stdout.fileno()).st_size > MAX_CAPTURE or
                             os.fstat(stderr.fileno()).st_size > MAX_CAPTURE):
                             raise LoopError(f"{agent} produced excessive output.")

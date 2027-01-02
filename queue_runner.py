@@ -198,7 +198,8 @@ def choose(root, run=False, runner=None, outer_guard=None, managed=False, *, sel
     args = SimpleNamespace(task=job["task"], demo=False, live=True, project=str(project),
                            context=job["context"], daily_call_budget=data["daily_call_budget"],
                            job_id=job["id"], state_dir=root / STATE, status_dir=None,
-                           kind=job.get("kind", "plan"), stage_candidate=job.get("kind") == "patch", planner=job["planner"], rounds=job.get("rounds", 1), timeout=90,
+                           kind=job.get("kind", "plan"), stage_candidate=job.get("kind") == "patch", planner=job["planner"], rounds=job.get("rounds", 1), timeout=180,
+                           independent_timeout=managed and selected_job_id is not None,
                            claude_model="haiku", codex_model="gpt-6.1-terra")
     result = execute_job(args, runner=runner, expected_context_hash=job["context_sha256"], guard=guard)
     return {k: v for k, v in result.items() if k != "private_result"}
