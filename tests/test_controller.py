@@ -378,4 +378,57 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue((q/STOP).exists())
         self.assertTrue((self.root/STOP).exists())
 
+    def test_scaled_batch_six_jobs_preserves_global_prior_reservations(self):
+        old=self.queue("old")
+        standalone_tick(old,demo_runner)
+        original=(old/STATE/LEDGER).read_bytes()
+        initialize(self.root,4,[old])
+        q=self.base/"scaled"
+        jobs=[]
+        for n in range(6):
+            path=f"scaled{n}.py"
+            (self.project/path).write_text(f"value = {n}\n")
+            jobs.append({"id":f"scaled-{n}","task":"Independent sample review","context":[path],"planner":"codex"})
+        batch_prepare(q,self.project,jobs,12,scaled=True)
+        with self.assertRaises(LoopError):
+            approve_batch(self.root,q,24,get_answer=self.fail,interactive=True)
+        with self.assertRaises(LoopError):
+            approve_batch(self.root,q,12,get_answer=self.fail,interactive=True,independent=True)
+        self.assertEqual(approve_batch(self.root,q,24,8,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,independent=True)["status"],"REGISTERED")
+        self.assertEqual([tick(self.root,demo_runner)["reserved_today"] for _ in jobs],[4,6,8,10,12,14])
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+        self.assertEqual((old/STATE/LEDGER).read_bytes(),original)
+        self.assertEqual(registry(self.root)[1]["daily_call_budget"],24)
+
+    def test_plan_revision_loop_bounded_two_rounds(self):
+        initialize(self.root,24)
+        q=self.base/"plan-rounds"
+        jobs=[{"id":"plan-rounds","task":"Plan sample","context":["one.py"],"planner":"codex","kind":"plan","rounds":2}]
+        batch_prepare(q,self.project,jobs,4)
+        approve_batch(self.root,q,24,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True,independent=True)
+        calls=[]
+        def mock(agent,prompt,schema):
+            calls.append(agent)
+            if schema is PROPOSAL_SCHEMA:
+                return {"proposal":"Plan with corrections"}
+            return {"verdict":"REVISE","findings":["Ordinary issue."]} if len(calls)==2 else {"verdict":"APPROVED","findings":[]}
+        out=tick(self.root,mock)
+        self.assertEqual(out["status"],"REVIEWED")
+        self.assertEqual(out["reserved_today"],4)
+        self.assertEqual(calls,["codex","claude","codex","claude"])
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+
+    def test_scaled_direct_arm_and_manual_run_refused(self):
+        q=self.base/"scaled-direct"
+        jobs=[]
+        for n in range(4):
+            path=f"direct{n}.py"
+            (self.project/path).write_text(f"value = {n}\n")
+            jobs.append({"id":f"direct-{n}","task":"Independent review","context":[path],"planner":"codex"})
+        batch_prepare(q,self.project,jobs,8,scaled=True)
+        with self.assertRaises(LoopError):
+            arm(q,interactive=True,get_answer=self.fail)
+        self.assertEqual(choose(q,run=True,runner=self.fail)["status"],"MANAGED_CONTROLLER_REQUIRED")
+        self.assertFalse(used_jobs(q))
+
 if __name__=="__main__":unittest.main()

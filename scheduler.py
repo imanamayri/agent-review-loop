@@ -15,11 +15,13 @@ import sys
 from duoloop import LoopError, private_context
 from job_runner import atomic_json, source_digest, now
 from queue_runner import (MANIFEST, MAX_MANIFEST, STOP, MANAGED, choose, decode,
-                          private_dir, safe_read, used_jobs, validate, job_max_calls)
+                          private_dir, safe_read, used_jobs, validate, job_max_calls,
+                          LEGACY_BATCH_CALLS, SCALED_BATCH_CALLS)
 
 ARM = "schedule.json"
 HEARTBEAT = "SCHEDULER_STATUS.json"
 MAX_BATCH = 3
+MAX_SCALED_BATCH = 6
 MAX_ARM = 4096
 
 
@@ -27,9 +29,9 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def prepare_jobs(project, jobs):
-    if not isinstance(jobs, list) or not 1 <= len(jobs) <= MAX_BATCH:
-        raise LoopError("One to three explicit jobs required.")
+def prepare_jobs(project, jobs, *, scaled=False):
+    if not isinstance(jobs, list) or not 1 <= len(jobs) <= (MAX_SCALED_BATCH if scaled else MAX_BATCH):
+        raise LoopError("One to three pilot jobs, or up to six explicitly scaled jobs required.")
     manifest = []
     for j in jobs:
         if not isinstance(j, dict) or set(j) not in ({"id", "task", "context", "planner"}, {"id", "task", "context", "planner", "kind"}, {"id", "task", "context", "planner", "kind", "rounds"}):
@@ -42,18 +44,20 @@ def prepare_jobs(project, jobs):
     return manifest
 
 
-def batch_prepare(root, project, jobs, cap=2):
-    if not isinstance(jobs, list) or not 1 <= len(jobs) <= MAX_BATCH:
-        raise LoopError("One to three explicit jobs required.")
+def batch_prepare(root, project, jobs, cap=2, *, scaled=False):
+    if not isinstance(jobs, list) or not 1 <= len(jobs) <= (MAX_SCALED_BATCH if scaled else MAX_BATCH):
+        raise LoopError("One to three pilot jobs, or up to six explicitly scaled jobs required.")
+    if type(cap) is not int or not 2 <= cap <= (SCALED_BATCH_CALLS if scaled else LEGACY_BATCH_CALLS):
+        raise LoopError("Invalid bounded batch cap.")
     project = Path(project).expanduser().resolve(strict=True)
     candidate = Path(root).expanduser().resolve()
     if project == candidate or project in candidate.parents or candidate in project.parents:
         raise LoopError("Project and private queue must be separate.")
-    manifest = prepare_jobs(project, jobs)
+    manifest = prepare_jobs(project, jobs, scaled=scaled)
     data = validate({"version": 1, "enabled": False, "project": str(project),
                      "daily_call_budget": cap, "jobs": manifest})
-    if sum(job_max_calls(j) for j in data["jobs"]) > 6:
-        raise LoopError("Pilot batch may reserve at most six calls.")
+    if sum(job_max_calls(j) for j in data["jobs"]) > (cap if scaled else LEGACY_BATCH_CALLS):
+        raise LoopError("Batch would exceed its permitted reservations.")
     root = private_dir(root, create=True)
     raw = json.dumps(data, ensure_ascii=False, indent=2).encode()+b"\n"
     if len(raw) > MAX_MANIFEST:
@@ -68,6 +72,8 @@ def batch_prepare(root, project, jobs, cap=2):
 
 def extend_batch(root, jobs, cap):
     """Append a bounded explicit job to a completed manual queue; keep its ledger."""
+    if type(cap) is not int or not 2 <= cap <= LEGACY_BATCH_CALLS:
+        raise LoopError("Manual extension is limited to the pilot cap.")
     root = private_dir(root)
     if os.path.lexists(root / STOP) or os.path.lexists(root / ARM):
         raise LoopError("Do not extend a stopped or scheduled queue.")
@@ -106,7 +112,7 @@ def check_snapshots(data, pending=None):
             raise LoopError("A source snapshot changed.")
 
 
-def arm(root, hours=24, get_answer=None, interactive=None):
+def arm(root, hours=24, get_answer=None, interactive=None, *, scaled=False):
     if interactive is None:
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if not interactive or type(hours) is not int or not 1 <= hours <= 48:
@@ -119,13 +125,13 @@ def arm(root, hours=24, get_answer=None, interactive=None):
     history = used_jobs(root)
     existing = {j["id"] for j in data["jobs"]}
     pending = existing - set(history)
-    if (len(data["jobs"]) > MAX_BATCH or data["enabled"] or not pending
+    if (len(data["jobs"]) > (MAX_SCALED_BATCH if scaled else MAX_BATCH) or data["daily_call_budget"] > (SCALED_BATCH_CALLS if scaled else LEGACY_BATCH_CALLS) or data["enabled"] or not pending
             or not set(history) <= existing
             or any(v.get("status") not in ("REVIEWED", "CANDIDATE_STAGED") for v in history.values())
             or any(j["approved"] for j in data["jobs"] if j["id"] in pending)):
         raise LoopError("Only disabled, unapproved pending jobs can be armed.")
-    if sum(job_max_calls(j) for j in data["jobs"]) > 6:
-        raise LoopError("Pilot batch may reserve at most six calls.")
+    if sum(job_max_calls(j) for j in data["jobs"]) > (SCALED_BATCH_CALLS if scaled else LEGACY_BATCH_CALLS):
+        raise LoopError("Batch exceeds permitted reservations.")
     check_snapshots(data, pending)
     approval = "ARM " + digest(raw + str(hours).encode())[:12]
     print(json.dumps({"mode": "read-only plans or private candidate staging only; no project writes or execution", "expires_in_hours": hours,
@@ -182,8 +188,8 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
         if digest(raw) != arm_data["manifest_sha256"]:
             raise LoopError("Approved batch changed.")
         data = validate(decode(raw))
-        if (not data["enabled"] or not 1 <= len(data["jobs"]) <= MAX_BATCH or not all(j["approved"] for j in data["jobs"])
-                or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > 6):
+        if (not data["enabled"] or not 1 <= len(data["jobs"]) <= (MAX_SCALED_BATCH if independent else MAX_BATCH) or data["daily_call_budget"] > (SCALED_BATCH_CALLS if independent else LEGACY_BATCH_CALLS) or not all(j["approved"] for j in data["jobs"])
+                or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > (SCALED_BATCH_CALLS if independent else LEGACY_BATCH_CALLS)):
             raise LoopError("Invalid armed batch.")
         history = used_jobs(root)
         if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT"}) for v in history.values()):
@@ -263,6 +269,7 @@ def main(argv=None):
     prepare.add_argument("--project", required=True, type=Path)
     prepare.add_argument("--jobs-file", required=True, type=Path, help="Private owner-authored JSON; never a remote instruction source.")
     prepare.add_argument("--daily-call-budget", type=int, default=2)
+    prepare.add_argument("--scaled", action="store_true", help="Prepare up to six disabled jobs for owner-approved independent controller admission only.")
     extend = commands.add_parser("extend-batch")
     extend.add_argument("--jobs-file", required=True, type=Path)
     extend.add_argument("--daily-call-budget", required=True, type=int)
@@ -274,7 +281,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         if args.command == "prepare-batch":
-            result = batch_prepare(args.queue_dir, args.project, decode(safe_read(args.jobs_file, MAX_MANIFEST)), args.daily_call_budget)
+            result = batch_prepare(args.queue_dir, args.project, decode(safe_read(args.jobs_file, MAX_MANIFEST)), args.daily_call_budget, scaled=args.scaled)
         elif args.command == "extend-batch":
             result = extend_batch(args.queue_dir, decode(safe_read(args.jobs_file, MAX_MANIFEST)), args.daily_call_budget)
         elif args.command == "arm":

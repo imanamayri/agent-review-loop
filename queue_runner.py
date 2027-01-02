@@ -22,6 +22,8 @@ STOP = "STOP"
 MANAGED = "managed-controller.json"
 MAX_MANIFEST = 64_000
 MAX_JOBS = 20
+LEGACY_BATCH_CALLS = 6
+SCALED_BATCH_CALLS = 12
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 TOP_KEYS = {"version", "enabled", "project", "daily_call_budget", "jobs"}
 JOB_KEYS = {"id", "approved", "task", "context", "context_sha256", "planner"}
@@ -70,13 +72,13 @@ def validate(data):
     if (not isinstance(data, dict) or set(data) != TOP_KEYS
             or type(data["version"]) is not int or data["version"] != 1
             or type(data["enabled"]) is not bool
-            or type(data["daily_call_budget"]) is not int or not 2 <= data["daily_call_budget"] <= 6
+            or type(data["daily_call_budget"]) is not int or not 2 <= data["daily_call_budget"] <= SCALED_BATCH_CALLS
             or not isinstance(data["project"], str) or not Path(data["project"]).is_absolute()
             or not isinstance(data["jobs"], list) or not 1 <= len(data["jobs"]) <= MAX_JOBS):
-        raise LoopError("Invalid queue schema, project path or daily budget (2–6 calls).")
+        raise LoopError("Invalid queue schema, project path or daily budget (2–12 calls).")
     seen = set()
     for j in data["jobs"]:
-        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS, ROUND_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or type(j.get("rounds", 1)) is not int or j.get("rounds", 1) not in (1, 2) or (j.get("kind", "plan") != "patch" and j.get("rounds", 1) != 1) or not isinstance(j["id"], str)
+        if (not isinstance(j, dict) or set(j) not in (JOB_KEYS, PATCH_KEYS, ROUND_KEYS) or j.get("kind", "plan") not in ("plan", "patch") or type(j.get("rounds", 1)) is not int or j.get("rounds", 1) not in (1, 2) or not isinstance(j["id"], str)
                 or not JOB_ID.fullmatch(j["id"]) or j["id"] in seen
                 or type(j["approved"]) is not bool or not isinstance(j["task"], str)
                 or not j["task"].strip() or len(j["task"].encode()) > 4000
@@ -99,6 +101,8 @@ def prepare(root, project, job_id, task, files, planner="claude", cap=2):
     if project == candidate or project in candidate.parents or candidate in project.parents:
         raise LoopError("Keep the queue and project in separate directories.")
     root = private_dir(root, create=True)
+    if cap > LEGACY_BATCH_CALLS:
+        raise LoopError("Larger queues must be prepared as scaled independent batches.")
     if not files:
         raise LoopError("At least one explicitly selected context file is required.")
     context = private_context(project, files)
@@ -144,6 +148,8 @@ def choose(root, run=False, runner=None, outer_guard=None, managed=False):
     manifest = root / MANIFEST
     raw = safe_read(manifest, MAX_MANIFEST)
     data = validate(decode(raw))
+    if run and not managed and (data["daily_call_budget"] > LEGACY_BATCH_CALLS or sum(job_max_calls(j) for j in data["jobs"]) > LEGACY_BATCH_CALLS):
+        return {"status":"MANAGED_CONTROLLER_REQUIRED","model_calls_started":0,"project_changes":False}
     checksum = hashlib.sha256(raw).digest()
 
     def guard():

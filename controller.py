@@ -17,14 +17,14 @@ import sys
 from duoloop import LoopError, SENSITIVE_TEXT, checked_json, REVIEW_SCHEMA
 from job_runner import atomic_json, now, MAX_LEDGER_BYTES
 from queue_runner import (MANIFEST, MAX_MANIFEST, MANAGED, STOP, decode,
-                          private_dir, safe_read, used_jobs, validate, job_max_calls, STATE)
-from scheduler import ARM, MAX_ARM, digest, stop, tick_with_heartbeat, plist, arm, check_snapshots
+                          private_dir, safe_read, used_jobs, validate, job_max_calls, STATE, LEGACY_BATCH_CALLS, SCALED_BATCH_CALLS)
+from scheduler import ARM, MAX_ARM, digest, stop, tick_with_heartbeat, plist, arm, check_snapshots, MAX_BATCH, MAX_SCALED_BATCH
 
 REGISTRY = "controller.json"
 HEARTBEAT = "CONTROLLER_STATUS.json"
 MAX_REGISTRY = 128000
 MAX_QUEUES = 100
-MAX_GLOBAL_CALLS = 12
+MAX_GLOBAL_CALLS = 48
 TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
 OK = {"REVIEWED", "CANDIDATE_STAGED"}
 ACTIVE = {"active", "active_independent"}
@@ -147,6 +147,8 @@ def entry(root, path, mode):
             raise LoopError("Invalid registration mode.")
         if mode == "active_independent":
             check_independent(data)
+        elif data["daily_call_budget"] > LEGACY_BATCH_CALLS or len(data["jobs"]) > MAX_BATCH or sum(job_max_calls(j) for j in data["jobs"]) > LEGACY_BATCH_CALLS:
+            raise LoopError("Larger batches require independent owner approval.")
         if arm_raw is None or os.path.lexists(q / STOP) or os.path.lexists(q / MANAGED):
             raise LoopError("Active registration requires an unused, locally armed queue.")
         ar = decode(arm_raw)
@@ -219,7 +221,7 @@ def exclusive_json(path, value):
 
 def initialize(root, cap, histories=()):
     if type(cap) is not int or not 2 <= cap <= MAX_GLOBAL_CALLS:
-        raise LoopError("Use a bounded daily budget (2–12).")
+        raise LoopError("Use a bounded daily budget (2–48).")
     root = private_dir(root, create=True)
     with lock(root):
         if os.path.lexists(root / STOP) or os.path.lexists(root / REGISTRY):
@@ -289,7 +291,7 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
         q,raw,data,history,arm_raw=queue_facts(root,path)
         if (data["enabled"] or history or arm_raw is not None or
                 os.path.lexists(q/STOP) or os.path.lexists(q/MANAGED) or
-                not 1 <= len(data["jobs"]) <= 3 or
+                not 1 <= len(data["jobs"]) <= (MAX_SCALED_BATCH if independent else MAX_BATCH) or
                 any(j["approved"] for j in data["jobs"]) or
                 any(x["path"] == str(q) for x in r["queues"]) or
                 {j["id"] for j in data["jobs"]} & ids):
@@ -302,7 +304,7 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
         day=now()[:10]
         previous=reserved(records,day)
         planned=sum(job_max_calls(j) for j in data["jobs"])
-        if planned>6 or previous+planned>new_cap:
+        if planned>(SCALED_BATCH_CALLS if independent else LEGACY_BATCH_CALLS) or previous+planned>new_cap:
             raise LoopError("Requested batch exceeds today's total reservations.")
         code="APPROVE "+digest(old+raw+encoded({"queue":str(q),"cap":new_cap,"hours":hours,"day":day,"independent":independent}))[:12]
         print(json.dumps({"mode":"local approved plans or private candidate staging only; no project writes, execution or paid overage",
@@ -319,7 +321,7 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
             raise LoopError("Scope changed during approval.")
         inspect(root,r);check_snapshots(data)
         exact_arm="ARM "+digest(raw+str(hours).encode())[:12]
-        result=arm(q,hours,get_answer=lambda _:exact_arm,interactive=True)
+        result=arm(q,hours,get_answer=lambda _:exact_arm,interactive=True,scaled=independent)
         if result["status"]!="ARMED":
             raise LoopError("Batch not armed.")
         if os.path.lexists(root/STOP) or now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old:

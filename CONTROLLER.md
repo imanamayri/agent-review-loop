@@ -65,8 +65,9 @@ python3 controller.py --controller-dir ~/.duoloop-controller approve-batch \
   --queue-dir ~/.private-new-queue --daily-call-budget 10 --hours 8
 ```
 
-The registry accepts a global cap between 2 and 12; individual batches
-remain capped at six reservations and one job per tick. The confirmation
+The registry accepts an explicitly chosen global cap between 2 and 48; default
+pilot batches remain capped at six reservations and one job per tick. Larger
+independent batches require the opt-in below. The confirmation
 pins the disabled manifest, registry, UTC day, requested cap and expiry.
 It will not approve more reservations than the new cap minus today's prior
 reservations. The existing private ledgers remain intact. No calls begin
@@ -115,3 +116,22 @@ must be explicitly approved for the exact untouched jobs, even if the old
 expiry passed. Root STOP is the last barrier released; a partial operation
 remains stopped for inspection. Do not run this after a safety or manual
 stop, or if you cannot actually verify the failed job's findings.
+
+## Scaling only after an explicit owner decision
+
+Default pilot preparation remains limited to three jobs and six calls.
+Larger **disabled** independent batches can be prepared with
+`scheduler.py prepare-batch --scaled --daily-call-budget 12`, up to six
+explicit jobs and at most twelve reserved calls. They cannot be run through
+the standalone scheduler or manual queue executor. Use the controller's
+exact `approve-batch --independent --daily-call-budget N` confirmation,
+where N is the owner's chosen aggregate UTC-day reservation limit (2–48).
+The existing registry and ledger are not raised by installing this code.
+Every batch is subject to disjoint source scopes, the actual reserved total,
+its unchanged context snapshot, expiry and provider/security stop rules.
+
+A plan can explicitly request `"kind":"plan","rounds":2` just like a
+bounded patch: one revision with an independent reviewer, maximum four
+reserved calls. No infinite retries, generated commands or self-updates.
+The owner should choose the cap against their actual provider allowances;
+the cap is neither provider usage information nor permission for paid overage.
