@@ -91,3 +91,27 @@ ledger remains immutable. No original project files are changed.
 
 Existing stopped queues and controller STOP markers are not cleared by
 this upgrade. Inspect them and explicitly authorize any recovery separately.
+
+## Explicit recovery of a previously stopped ordinary rejection
+
+Only after a human has read the actual failed job's review findings and
+confirmed the failure was a normal correctness/quality issue (not security,
+malformed output, provider error, changed scope or a manual STOP), the owner
+may explicitly recover the untouched independent pending jobs from a prior
+batch with an exact interactive confirmation:
+
+```sh
+python3 controller.py --controller-dir ~/.duoloop-controller recover-independent \
+  --queue-dir ~/.private-previous-queue --hours 8
+```
+
+This checks local result, original scheduler heartbeat, unique job IDs,
+private original STOP markers, pinned registry and source snapshots, disjoint
+scopes, and remaining reservations under the **unchanged** global daily cap.
+The failed job stays terminal and no model calls occur in recovery itself.
+The original registry, arm, ownership marker, heartbeat and both STOP
+markers are preserved in private recovery records. A fresh bounded expiry
+must be explicitly approved for the exact untouched jobs, even if the old
+expiry passed. Root STOP is the last barrier released; a partial operation
+remains stopped for inspection. Do not run this after a safety or manual
+stop, or if you cannot actually verify the failed job's findings.

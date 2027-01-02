@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from controller import initialize, register, approve_batch, tick, launch_plist, registry, REGISTRY
+from controller import initialize, register, approve_batch, recover_independent, tick, launch_plist, registry, REGISTRY
 from duoloop import LoopError, demo_runner, PROPOSAL_SCHEMA
 from queue_runner import MANIFEST, MANAGED, STOP, choose, STATE, used_jobs
 from scheduler import batch_prepare, arm, tick as standalone_tick
@@ -277,5 +277,95 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
         self.assertTrue((self.root/STOP).exists())
         self.assertFalse(used_jobs(q))
+
+    def stopped_batch(self):
+        initialize(self.root,6)
+        q=self.base/"stopped"
+        jobs=[]
+        for i in range(3):
+            path=f"stopped{i}.py"
+            (self.project/path).write_text(f"value = {i}\n")
+            jobs.append({"id":f"stopped-{i}","task":"Review sample source","context":[path],"planner":"codex"})
+        batch_prepare(q,self.project,jobs,6)
+        approve_batch(self.root,q,6,8,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True)
+        def revise(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"REVISE","findings":["Ordinary correctness issue."]}
+        self.assertEqual(tick(self.root,revise)["status"],"ROUND_LIMIT")
+        self.assertTrue((q/STOP).exists())
+        self.assertTrue((self.root/STOP).exists())
+        return q
+
+    def test_explicit_recovery_preserves_original_ledgers_and_stops(self):
+        q=self.stopped_batch()
+        previous=used_jobs(q)["stopped-0"]
+        initial_registry=(self.root/REGISTRY).read_bytes()
+        initial_arm=(q/"schedule.json").read_bytes()
+        initial_history=(q/STATE/LEDGER).read_bytes()
+        out=recover_independent(self.root,q,8,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True)
+        self.assertEqual(out["status"],"RECOVERED")
+        self.assertEqual(out["max_new_calls"],4)
+        self.assertEqual(out["reserved_today"],2)
+        self.assertEqual((q/STATE/LEDGER).read_bytes(),initial_history)
+        archive=next(self.root.glob("recovery-*"));qa=next(q.glob("recovery-*"))
+        self.assertEqual((archive/"previous-registry.json").read_bytes(),initial_registry)
+        self.assertEqual((qa/"previous-arm.json").read_bytes(),initial_arm)
+        self.assertEqual((archive/STOP).read_bytes(),b"")
+        self.assertEqual((qa/STOP).read_bytes(),b"")
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],4)
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],6)
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+        self.assertEqual(used_jobs(q)["stopped-0"],previous)
+
+    def test_recovery_cancellation_leaves_old_stop_and_no_calls(self):
+        q=self.stopped_batch()
+        before=(self.root/REGISTRY).read_bytes()
+        self.assertEqual(recover_independent(self.root,q,get_answer=lambda p:"",interactive=True)["status"],"CANCELLED")
+        self.assertTrue((q/STOP).exists())
+        self.assertTrue((self.root/STOP).exists())
+        self.assertEqual((self.root/REGISTRY).read_bytes(),before)
+        self.assertEqual(tick(self.root,self.fail)["status"],"PAUSED")
+
+    def test_recovery_rejects_changed_pending_snapshot(self):
+        q=self.stopped_batch()
+        (self.project/"stopped1.py").write_text("value = 999\n")
+        with self.assertRaises(LoopError):
+            recover_independent(self.root,q,get_answer=self.fail,interactive=True)
+        self.assertTrue((q/STOP).exists())
+        self.assertTrue((self.root/STOP).exists())
+
+    def test_recovery_rejects_changed_result_during_confirmation(self):
+        q=self.stopped_batch()
+        def tamper(p):
+            (q/STATE/"stopped-0.result.json").write_text("{}")
+            return p.split("Type ")[1].split(" to")[0]
+        with self.assertRaises(LoopError):
+            recover_independent(self.root,q,get_answer=tamper,interactive=True)
+        self.assertTrue((q/STOP).exists())
+        self.assertTrue((self.root/STOP).exists())
+
+    def test_recovery_expired_original_arm_requires_fresh_approval(self):
+        q=self.stopped_batch()
+        ar=q/"schedule.json"
+        old=json.loads(ar.read_text())
+        old["expires_at"]="2000-01-01T00:00:00+00:00"
+        atomic_json(ar,old)
+        r=registry(self.root)[1]
+        r["queues"][0]["arm_sha256"]=hashlib.sha256(ar.read_bytes()).hexdigest()
+        atomic_json(self.root/REGISTRY,r)
+        out=recover_independent(self.root,q,1,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True)
+        self.assertEqual(out["status"],"RECOVERED")
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],4)
+
+    def test_recovery_refuses_blocked_job(self):
+        initialize(self.root,4)
+        q=self.queue("blocked")
+        self.add(q)
+        def blocked(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"BLOCKED","findings":["Unsafe context."]}
+        self.assertEqual(tick(self.root,blocked)["status"],"BLOCKED")
+        with self.assertRaises(LoopError):
+            recover_independent(self.root,q,get_answer=self.fail,interactive=True)
+        self.assertTrue((q/STOP).exists())
+        self.assertTrue((self.root/STOP).exists())
 
 if __name__=="__main__":unittest.main()

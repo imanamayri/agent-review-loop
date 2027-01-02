@@ -205,14 +205,17 @@ def check_batch_isolation(facts, independent):
 
 
 
-def exclusive_json(path, value):
+def exclusive_bytes(path, value):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
                  getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as file:
-        file.write(encoded(value)+b"\n")
+        file.write(value)
         file.flush()
         os.fsync(file.fileno())
 
+
+def exclusive_json(path, value):
+    exclusive_bytes(path,encoded(value)+b"\n")
 
 def initialize(root, cap, histories=()):
     if type(cap) is not int or not 2 <= cap <= MAX_GLOBAL_CALLS:
@@ -333,6 +336,110 @@ def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=Non
                 "daily_call_budget":new_cap,"prior_calls_reserved_today":previous}
 
 
+def recover_independent(root, path, hours=8, get_answer=None, interactive=None):
+    """Explicit local recovery of an old fail-closed, ordinary rejection.
+
+    Never start a model call here. Preserve prior ledgers, failed job IDs,
+    STOP markers, original arm and registry in private recovery records.
+    """
+    if interactive is None:
+        interactive=sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive or type(hours) is not int or not 1<=hours<=48:
+        raise LoopError("Recovery requires local terminal and bounded expiry.")
+    root=private_dir(root)
+    q=private_dir(path)
+    with lock(root):
+        old,r=registry(root)
+        # Old releases wrote empty STOP markers for both ordinary and manual
+        # halts. Require an affirmative human acknowledgement regardless.
+        if safe_read(root/STOP,4096)!=b"" or safe_read(q/STOP,4096)!=b"":
+            raise LoopError("Unexpected STOP marker; inspect manually.")
+        facts,records,_=inspect(root,r)
+        matches=[f for f in facts if f[1]==q]
+        if len(matches)!=1:
+            raise LoopError("Queue is not registered.")
+        e,_,data,h,ar=matches[0]
+        if e["mode"]!="active" or any(f[0]["mode"] in ACTIVE and f[1]!=q and
+                set(f[3])!={j["id"] for j in f[2]["jobs"]} for f in facts):
+            raise LoopError("Recovery only for a single previously active batch.")
+        rejected=[j for j in data["jobs"] if h.get(j["id"],{}).get("status")=="ROUND_LIMIT"]
+        pending=[j for j in data["jobs"] if j["id"] not in h]
+        if len(rejected)!=1 or not pending or any(v["status"] not in OK|{"ROUND_LIMIT"} for v in h.values()):
+            raise LoopError("Only one ordinary failed job and untouched pending jobs are eligible.")
+        failed=rejected[0]
+        # Verify the original scheduling report, not a remote status.
+        heartbeat=decode(safe_read(q/"SCHEDULER_STATUS.json",32000))
+        if (not isinstance(heartbeat,dict) or heartbeat.get("status")!="ROUND_LIMIT"
+                or heartbeat.get("job_id")!=failed["id"] or heartbeat.get("project_changes") is not False):
+            raise LoopError("Original scheduler rejection cannot be established.")
+        check_independent(data)
+        normal_rejection(q,failed,h[failed["id"]])
+        check_snapshots(data,{j["id"] for j in pending})
+        arm_data=decode(ar)
+        if (not isinstance(arm_data,dict) or set(arm_data)!={"version","manifest_sha256","expires_at","max_calls"}
+                or arm_data["version"]!=1 or arm_data["manifest_sha256"]!=e["manifest_sha256"]
+                or arm_data["max_calls"]!=sum(job_max_calls(j) for j in data["jobs"])
+                or sum(v["reservation"] for v in h.values())+sum(job_max_calls(j) for j in pending)>arm_data["max_calls"]):
+            raise LoopError("Original arm or reservation is inconsistent.")
+        day=now()[:10]
+        planned=sum(job_max_calls(j) for j in pending)
+        total=reserved(records,day)
+        if total+planned>r["daily_call_budget"]:
+            raise LoopError("Today's preserved reservations cannot fit recovery.")
+        result_raw=safe_read(q/STATE/(failed["id"]+".result.json"),MAX_LEDGER_BYTES)
+        marker_raw=safe_read(q/MANAGED,4096)
+        heartbeat_raw=safe_read(q/"SCHEDULER_STATUS.json",32000)
+        proposal={"queue":str(q),"failed_job":failed["id"],"result_sha256":digest(result_raw),
+                  "review_findings":decode(result_raw)["history"][-1]["findings"],
+                  "pending_jobs":pending,"original_history_sha256":history_sha(h),
+                  "reserved_today":total,"max_new_calls":planned,"cap_unchanged":r["daily_call_budget"],
+                  "expires_in_hours":hours,"utc_day":day,
+                  "requires_owner_confirmation":"Review the failed job and confirm it is an ordinary quality issue and neither STOP was a safety or manual stop. Remaining jobs must be independent."}
+        code="RECOVER "+digest(old+ar+marker_raw+heartbeat_raw+encoded(proposal))[:12]
+        print(json.dumps(proposal,indent=2))
+        if (get_answer or input)(f"Type {code} to reauthorize ONLY those untouched independent jobs, or Enter to cancel: ")!=code:
+            return {"status":"CANCELLED","model_calls_started":0}
+        if (now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old
+                or safe_read(q/ARM,MAX_ARM)!=ar or safe_read(q/MANAGED,4096)!=marker_raw
+                or used_jobs(q)!=h or safe_read(q/STOP,4096)!=b"" or safe_read(root/STOP,4096)!=b""
+                or safe_read(q/STATE/(failed["id"]+".result.json"),MAX_LEDGER_BYTES)!=result_raw
+                or safe_read(q/"SCHEDULER_STATUS.json",32000)!=heartbeat_raw):
+            raise LoopError("Recovery scope changed.")
+        inspect(root,r)
+        check_snapshots(data,{j["id"] for j in pending})
+        # Keep root STOP as the last barrier until all other durable records
+        # are updated. Any partial failure remains stopped and inspectable.
+        name="recovery-"+code.split()[1]
+        archive=root/name
+        archive.mkdir(mode=0o700)
+        queue_archive=q/name
+        queue_archive.mkdir(mode=0o700)
+        exclusive_json(archive/"reviewed-recovery.json",proposal)
+        exclusive_bytes(archive/"previous-registry.json",old)
+        exclusive_bytes(queue_archive/"previous-arm.json",ar)
+        exclusive_bytes(queue_archive/"previous-marker.json",marker_raw)
+        exclusive_bytes(queue_archive/"previous-heartbeat.json",heartbeat_raw)
+        # An expiry is a new bounded authorization for the unchanged manifest;
+        # the aggregate cap and historical reservations are never reset.
+        arm_data["expires_at"]=(dt.datetime.now(dt.timezone.utc)+dt.timedelta(hours=hours)).isoformat()
+        atomic_json(q/ARM,arm_data)
+        e["mode"]="active_independent"
+        e["arm_sha256"]=digest(safe_read(q/ARM,MAX_ARM))
+        atomic_json(q/MANAGED,{"controller":str(root),"manifest_sha256":e["manifest_sha256"],"mode":"active_independent"})
+        atomic_json(root/REGISTRY,r)
+        inspect(root,r)
+        check_rejections(e,q,data,h)
+        # Both original empty markers are moved, never discarded; any
+        # newly created STOP after the move is honored by the next tick.
+        os.rename(q/STOP,queue_archive/STOP)
+        if os.path.lexists(q/STOP):
+            raise LoopError("New local stop requested during recovery.")
+        os.rename(root/STOP,archive/STOP)
+        return {"status":"RECOVERED","model_calls_started":0,"max_new_calls":planned,
+                "reserved_today":total,"daily_call_budget":r["daily_call_budget"],
+                "pending_jobs":len(pending)}
+
+
 def reserved(records, day):
     return sum(v["reservation"] for v in records.values() if v["day"]==day)
 
@@ -424,6 +531,9 @@ def main(argv=None):
     approve.add_argument("--daily-call-budget",required=True,type=int)
     approve.add_argument("--hours",type=int,default=8)
     approve.add_argument("--independent",action="store_true",help="Owner confirms tasks are independent and disjoint; ordinary REVISE exhaustion does not stop other jobs.")
+    recover=sub.add_parser("recover-independent")
+    recover.add_argument("--queue-dir",required=True,type=Path)
+    recover.add_argument("--hours",type=int,default=8)
     sub.add_parser("tick"); sub.add_parser("stop")
     preview=sub.add_parser("plist-preview");preview.add_argument("--interval",type=int,default=300)
     args=p.parse_args(argv)
@@ -435,6 +545,8 @@ def main(argv=None):
             result=register(root,args.queue_dir)
         elif args.cmd=="approve-batch":
             result=approve_batch(root,args.queue_dir,args.daily_call_budget,args.hours,independent=args.independent)
+        elif args.cmd=="recover-independent":
+            result=recover_independent(root,args.queue_dir,args.hours)
         elif args.cmd=="tick":
             result=tick(root)
         elif args.cmd=="stop":
