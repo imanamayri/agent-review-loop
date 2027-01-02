@@ -65,3 +65,17 @@ class StatusMirrorTest(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaises(LoopError): configure(self.queue,self.destination)
         self.assertFalse((self.destination/OUTPUT).exists())
+    def test_preconfigure_empty_queue_then_sync_with_real_state(self):
+        q=self.root/"new_queue"
+        prepare(q,self.project,"new","Private task text never exported",["one.py"],"codex",2)
+        configure(q,self.destination)
+        self.assertEqual(json.loads((self.destination/OUTPUT).read_text())["jobs"],[])
+        raw=(q/MANIFEST).read_bytes()
+        authorize(q,get_answer=lambda _: "ENABLE "+hashlib.sha256(raw).hexdigest()[:12],interactive=True)
+        choose(q,run=True,runner=demo_runner)
+        self.assertEqual(mirror(q)["status"],"PROJECTED")
+        self.assertEqual(json.loads((self.destination/OUTPUT).read_text())["jobs"][0]["id"],"new")
+        # A completed ledger cannot be replaced by an empty status if removed.
+        (q/STATE).rename(q/"archived-state")
+        with self.assertRaises(LoopError):mirror(q)
+        self.assertEqual(json.loads((self.destination/OUTPUT).read_text())["jobs"][0]["id"],"new")

@@ -1,0 +1,56 @@
+# Durable local dispatcher (experimental)
+
+The persistent user login LaunchAgent runs **one** controller tick on a fixed
+interval. It performs no work until a local owner has explicitly approved a
+specific batch with `scheduler.py arm` and registered its exact manifest and
+arm record with `controller.py register`. Direct scheduler and queue runner
+invocations refuse registered batches. The dispatcher takes a nonblocking
+global lock and checks aggregate UTC-day reservations across registered
+queues, including historical completed or stopped pilots. This cap counts
+reserved calls, not actual provider quota. There is no remote instruction
+ingest, shell execution from model output, automated repo write, CI, merge,
+deployment, payment, or self-update.
+
+Only one controller should be used per OS account. The cap covers its
+registered queues, not separate manual CLI calls or other installations.
+Before registering, unload all old standalone queue LaunchAgents and verify
+nothing is running. Keep existing private ledgers (including STOP files).
+History-only registrations do not modify their original queue or ledger.
+
+Use a separate pinned checkout for the persistent code. Do not edit that
+checkout while the service is loaded. On another computer, install Python,
+Git, the relevant CLI tools and their own authorized accounts; install Node
+for JS/TS testing, then clone this repo and repeat the local installation.
+Never transfer auth tokens or sync raw private queues to Drive.
+
+## Initial installation, no new model calls
+
+```sh
+python3 controller.py --controller-dir ~/.duoloop-controller init \
+  --daily-call-budget 4 --history /absolute/path/to/first-completed-queue \
+  --history /absolute/path/to/second-completed-queue
+python3 controller.py --controller-dir ~/.duoloop-controller tick
+python3 controller.py --controller-dir ~/.duoloop-controller plist-preview --interval 300
+```
+
+The owner may install the generated plist in their user's LaunchAgents folder
+and load it explicitly with launchctl. The default initial status is IDLE;
+the owner must confirm the system's actual heartbeat. It only operates when
+macOS is running and the user's session is available. The approved queue
+files, registry, and ledgers remain local and private. Use `controller.py
+--controller-dir ... stop` to stop all queued work at the next guard; unload
+the LaunchAgent for removal. A crashed/mutated ledger, blocked job, or STOP
+requires inspection, not automatic retry or resetting history.
+
+New jobs: create a disabled queue with `scheduler.py prepare-batch`, configure
+a dedicated private status destination if desired (including before any job
+has run), explicitly approve `arm`, and interactively `register`. The
+controller executes at most one job per tick and preserves the exact review
+and staging behavior. Each active queue has its own cap and expiry, in
+addition to the controller's aggregate cap. An unfinished batch never starts
+after expiry; reserve the full possible review round count before calls.
+Nothing applied to the source repository. Integration, runtime tests and
+pushes remain separate owner-controlled steps.
+
+This is an experimental transport and dispatch layer, not a fully autonomous
+coding/release system. No untrusted task document is automatically consumed.

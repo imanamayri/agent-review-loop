@@ -14,7 +14,7 @@ import sys
 
 from duoloop import LoopError, private_context
 from job_runner import atomic_json, source_digest, now
-from queue_runner import (MANIFEST, MAX_MANIFEST, STOP, choose, decode,
+from queue_runner import (MANIFEST, MAX_MANIFEST, STOP, MANAGED, choose, decode,
                           private_dir, safe_read, used_jobs, validate, job_max_calls)
 
 ARM = "schedule.json"
@@ -157,10 +157,12 @@ def stop(root):
         pass
 
 
-def tick(root, runner=None):
+def tick(root, runner=None, *, controller_guard=None):
     root = private_dir(root)
     def result(status, calls=0):
         return {"status": status, "model_calls_started": calls, "project_changes": False}
+    if os.path.lexists(root / MANAGED) and controller_guard is None:
+        return result("MANAGED_BY_CONTROLLER")
     if os.path.lexists(root / STOP):
         return result("PAUSED")
     if not os.path.lexists(root / ARM):
@@ -200,12 +202,14 @@ def tick(root, runner=None):
         # choose() binds its own selected snapshot and ledger lock. Pass an
         # outer guard to ensure that the scheduled authorization remains valid.
         def guard():
+            if controller_guard is not None:
+                controller_guard()
             if os.path.lexists(root / STOP) or digest(safe_read(root / MANIFEST, MAX_MANIFEST)) != arm_data["manifest_sha256"] or dt.datetime.now(dt.timezone.utc) >= expiry:
                 raise LoopError("Scheduled scope changed or expired.")
             if decode(safe_read(root / ARM, MAX_ARM)) != arm_data:
                 raise LoopError("Schedule record changed.")
         guard()
-        value = choose(root, run=True, runner=runner, outer_guard=guard)
+        value = choose(root, run=True, runner=runner, outer_guard=guard, managed=controller_guard is not None)
         if value["status"] in ("BLOCKED", "ROUND_LIMIT"):
             stop(root)
         return value
@@ -215,9 +219,9 @@ def tick(root, runner=None):
         return {"status": "STOPPED_INSPECT_LEDGER", "project_changes": False}
 
 
-def tick_with_heartbeat(root, runner=None):
+def tick_with_heartbeat(root, runner=None, *, controller_guard=None):
     root = private_dir(root)
-    value = tick(root, runner=runner)
+    value = tick(root, runner=runner, controller_guard=controller_guard)
     # Redacted scheduler heartbeat. No task, code, paths, or provider output.
     atomic_json(root / HEARTBEAT, dict(value, checked_at=now()))
     # Optional one-way projection; failures never trigger a model retry.

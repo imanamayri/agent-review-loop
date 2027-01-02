@@ -22,7 +22,7 @@ PHASES = {"starting", "finished", "needs_new_job", "claude_call", "codex_call", 
 JOB_KEYS = {"id", "status", "phase", "started_at", "finished_at", "model_calls_started"}
 HEARTBEAT_STATES = JOB_STATES | {"PAUSED", "NOT_ARMED", "EXPIRED", "WAIT_DAILY_BUDGET", "BATCH_COMPLETE",
                                   "STOPPED_INSPECT_LEDGER", "NEEDS_INSPECTION", "OCCUPIED_OR_INTERRUPTED",
-                                  "NO_NEW_JOB", "DISABLED", "AWAITING_APPROVAL"}
+                                  "NO_NEW_JOB", "DISABLED", "AWAITING_APPROVAL", "MANAGED_BY_CONTROLLER"}
 
 
 def timestamp(value, optional=False):
@@ -36,10 +36,19 @@ def timestamp(value, optional=False):
     return date.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
 
 
-def projection(root):
+def projection(root, allow_empty=False):
     root=private_dir(root)
-    state=private_dir(root/STATE)
-    raw=decode(safe_read(state/STATUS, MAX_BYTES))
+    if not os.path.lexists(root/STATE):
+        if not allow_empty:
+            raise LoopError("Expected private execution state is missing.")
+        # A newly prepared/armed queue has not run yet. Pin its empty projection
+        # to its validated manifest timestamp, rather than inventing a job.
+        validate(decode(safe_read(root/MANIFEST,MAX_MANIFEST)))
+        stamp=dt.datetime.fromtimestamp((root/MANIFEST).stat().st_mtime,dt.timezone.utc).isoformat(timespec="seconds")
+        raw={"updated_at":stamp,"jobs":[]}
+    else:
+        state=private_dir(root/STATE)
+        raw=decode(safe_read(state/STATUS, MAX_BYTES))
     if not isinstance(raw,dict) or set(raw)!={"updated_at","jobs"} or not isinstance(raw["jobs"],list) or len(raw["jobs"])>20:
         raise LoopError("Unexpected status structure.")
     jobs=[]
@@ -92,10 +101,11 @@ def configure(root,destination):
     if os.path.lexists(config) or os.path.lexists(target/OUTPUT):
         raise LoopError("A mirror or destination file already exists; inspect instead of overwriting.")
     # Validate that the only source is the dedicated redacted status.
-    projection(root)
+    initial_empty=not os.path.lexists(root/STATE)
+    projection(root,allow_empty=initial_empty)
     fd=os.open(config,os.O_CREAT|os.O_EXCL|os.O_WRONLY|getattr(os,"O_NOFOLLOW",0),0o600)
     with os.fdopen(fd,"w",encoding="utf-8") as handle:
-        json.dump({"version":1,"destination":str(target),"last_sha256":None},handle)
+        json.dump({"version":1,"destination":str(target),"last_sha256":None,"initial_empty":initial_empty},handle)
     return mirror(root)
 
 
@@ -104,13 +114,17 @@ def mirror(root):
     config=root/CONFIG
     config_raw=safe_read(config,4096)
     conf=decode(config_raw)
-    if not isinstance(conf,dict) or set(conf)!={"version","destination","last_sha256"} or conf["version"]!=1:
+    if (not isinstance(conf,dict) or set(conf) not in ({"version","destination","last_sha256"},{"version","destination","last_sha256","initial_empty"}) or conf["version"]!=1
+            or type(conf.get("initial_empty",False)) is not bool):
         raise LoopError("Invalid mirror config.")
     target=target_dir(root,conf["destination"])
     if str(target)!=conf["destination"]:
         raise LoopError("Destination moved.")
     path=target/OUTPUT
-    data=projection(root)
+    data=projection(root,allow_empty=conf.get("initial_empty",False))
+    had_empty=conf.get("initial_empty",False)
+    if had_empty and os.path.lexists(root/STATE):
+        conf["initial_empty"]=False
     raw=(json.dumps(data,ensure_ascii=True,sort_keys=True,indent=2)+"\n").encode()
     sha=hash_bytes(raw)
     if len(raw)>MAX_BYTES:
@@ -121,7 +135,7 @@ def mirror(root):
         # Destination content is untrusted. Compare bytes only, never parse or follow instructions.
         current=path.read_bytes()
         if current==raw:
-            if conf["last_sha256"]!=sha:
+            if conf["last_sha256"]!=sha or had_empty!=conf.get("initial_empty",False):
                 conf["last_sha256"]=sha
                 atomic_json(config,conf)
             return {"status":"UNCHANGED","sha256":sha}

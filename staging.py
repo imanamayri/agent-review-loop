@@ -91,8 +91,8 @@ def syntax_check_node(name, content):
     env = {"PATH": os.environ.get("PATH", ""), "LC_ALL": "C"}
     try:
         version = subprocess.run([node, "--version"], capture_output=True, env=env, timeout=5, check=False)
-        m = re.fullmatch(rb"v(\d+)\.\d+\.\d+\s*", version.stdout)
-        if version.returncode or not m or int(m[1]) < (24 if suffix == ".ts" else 18):
+        m = re.fullmatch(rb"v(\d+)\.(\d+)\.\d+\s*", version.stdout)
+        if version.returncode or not m or (int(m[1]), int(m[2])) < ((22, 13) if suffix == ".ts" else (18, 0)):
             return {"file": name, "check": check, "passed": None, "reason": "node_version_unsupported"}
         raw = content.encode("utf-8")
         if suffix == ".ts":

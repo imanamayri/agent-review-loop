@@ -19,6 +19,7 @@ from job_runner import JOB_ID, LEDGER, MAX_LEDGER_BYTES, atomic_json, execute_jo
 MANIFEST = "review-queue.json"
 STATE = "state"
 STOP = "STOP"
+MANAGED = "managed-controller.json"
 MAX_MANIFEST = 64_000
 MAX_JOBS = 20
 SHA256 = re.compile(r"[a-f0-9]{64}\Z")
@@ -136,8 +137,10 @@ def used_jobs(root):
     return data["jobs"]
 
 
-def choose(root, run=False, runner=None, outer_guard=None):
+def choose(root, run=False, runner=None, outer_guard=None, managed=False):
     root = private_dir(root)
+    if run and os.path.lexists(root / MANAGED) and not managed:
+        return {"status": "MANAGED_BY_CONTROLLER", "model_calls_started": 0, "project_changes": False}
     manifest = root / MANIFEST
     raw = safe_read(manifest, MAX_MANIFEST)
     data = validate(decode(raw))
