@@ -54,3 +54,21 @@ pushes remain separate owner-controlled steps.
 
 This is an experimental transport and dispatch layer, not a fully autonomous
 coding/release system. No untrusted task document is automatically consumed.
+
+## Combined approval for a new batch and an aggregate cap
+
+The owner can prepare a new disabled queue and use a single exact local
+approval for its scope, maximum reservations, expiry and global cap:
+
+```sh
+python3 controller.py --controller-dir ~/.duoloop-controller approve-batch \
+  --queue-dir ~/.private-new-queue --daily-call-budget 10 --hours 8
+```
+
+The registry accepts a global cap between 2 and 12; individual batches
+remain capped at six reservations and one job per tick. The confirmation
+pins the disabled manifest, registry, UTC day, requested cap and expiry.
+It will not approve more reservations than the new cap minus today's prior
+reservations. The existing private ledgers remain intact. No calls begin
+inside approval itself; the installed dispatcher handles the registered
+batch. Update the pinned worker only when unloaded and no job is running.

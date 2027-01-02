@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from controller import initialize, register, tick, launch_plist, registry, REGISTRY
+from controller import initialize, register, approve_batch, tick, launch_plist, registry, REGISTRY
 from duoloop import LoopError, demo_runner, PROPOSAL_SCHEMA
 from queue_runner import MANIFEST, MANAGED, STOP, choose, STATE, used_jobs
 from scheduler import batch_prepare, arm, tick as standalone_tick
@@ -129,5 +129,51 @@ class ControllerTest(unittest.TestCase):
             return {"proposal":"Plan"}
         self.assertEqual(tick(self.root,mock)["status"],"STOPPED_INSPECT_LEDGER")
         self.assertEqual(len(calls),1)
+
+    def test_one_approval_raises_cap_and_registers_three_job_batch(self):
+        old=self.queue("old",rounds=2)
+        def mock(agent,prompt,schema):
+            return {"proposal":json.dumps({"edits":[{"path":"one.py","old":"return 1","new":"return 2"}]})} if schema is PROPOSAL_SCHEMA else {"verdict":"APPROVED","findings":[]}
+        self.assertEqual(standalone_tick(old,mock)["status"],"CANDIDATE_STAGED")
+        original=(old/STATE/LEDGER).read_bytes()
+        initialize(self.root,4,[old])
+        q=self.base/"night"
+        jobs=[{"id":f"night-{i}","task":"Review sample source","context":["one.py"],"planner":"codex"} for i in range(3)]
+        batch_prepare(q,self.project,jobs,6)
+        approvals=[]
+        def yes(prompt):
+            approvals.append(prompt)
+            return prompt.split("Type ")[1].split(" to")[0]
+        self.assertEqual(approve_batch(self.root,q,10,8,get_answer=yes,interactive=True)["status"],"REGISTERED")
+        self.assertEqual(len(approvals),1)
+        self.assertEqual(registry(self.root)[1]["daily_call_budget"],10)
+        self.assertEqual([tick(self.root,demo_runner)["reserved_today"] for _ in range(3)],[6,8,10])
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+        self.assertEqual((old/STATE/LEDGER).read_bytes(),original)
+
+    def test_combined_approval_cancellation_no_changes(self):
+        initialize(self.root,4)
+        q=self.base/"night"
+        batch_prepare(q,self.project,[{"id":"night","task":"Review sample","context":["one.py"],"planner":"codex"}],2)
+        self.assertEqual(approve_batch(self.root,q,10,get_answer=lambda _:"",interactive=True)["status"],"CANCELLED")
+        self.assertEqual(registry(self.root)[1]["daily_call_budget"],4)
+        self.assertFalse((q/MANAGED).exists())
+        self.assertFalse((q/"schedule.json").exists())
+        self.assertFalse(used_jobs(q))
+
+    def test_combined_approval_refuses_overbudget_and_stale_scope(self):
+        initialize(self.root,4)
+        q=self.base/"night"
+        jobs=[{"id":f"night-{i}","task":"Review sample","context":["one.py"],"planner":"codex"} for i in range(3)]
+        batch_prepare(q,self.project,jobs,6)
+        with self.assertRaises(LoopError):
+            approve_batch(self.root,q,4,get_answer=self.fail,interactive=True)
+        def change(prompt):
+            (self.project/"one.py").write_text("def one(): return 2\n")
+            return prompt.split("Type ")[1].split(" to")[0]
+        with self.assertRaises(LoopError):
+            approve_batch(self.root,q,10,get_answer=change,interactive=True)
+        self.assertEqual(registry(self.root)[1]["daily_call_budget"],4)
+        self.assertFalse((q/MANAGED).exists())
 
 if __name__=="__main__":unittest.main()

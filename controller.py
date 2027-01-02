@@ -18,12 +18,13 @@ from duoloop import LoopError
 from job_runner import atomic_json, now
 from queue_runner import (MANIFEST, MAX_MANIFEST, MANAGED, STOP, decode,
                           private_dir, safe_read, used_jobs, validate, job_max_calls)
-from scheduler import ARM, MAX_ARM, digest, stop, tick_with_heartbeat, plist
+from scheduler import ARM, MAX_ARM, digest, stop, tick_with_heartbeat, plist, arm, check_snapshots
 
 REGISTRY = "controller.json"
 HEARTBEAT = "CONTROLLER_STATUS.json"
 MAX_REGISTRY = 128000
 MAX_QUEUES = 100
+MAX_GLOBAL_CALLS = 12
 TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
 OK = {"REVIEWED", "CANDIDATE_STAGED"}
 
@@ -55,7 +56,7 @@ def registry(root):
     r = decode(raw)
     if (not isinstance(r, dict) or set(r) != {"version", "daily_call_budget", "queues"}
             or r["version"] != 1 or type(r["daily_call_budget"]) is not int
-            or not 2 <= r["daily_call_budget"] <= 6 or not isinstance(r["queues"], list)
+            or not 2 <= r["daily_call_budget"] <= MAX_GLOBAL_CALLS or not isinstance(r["queues"], list)
             or len(r["queues"]) > MAX_QUEUES):
         raise LoopError("Invalid controller registry.")
     for e in r["queues"]:
@@ -144,8 +145,8 @@ def exclusive_json(path, value):
 
 
 def initialize(root, cap, histories=()):
-    if type(cap) is not int or not 2 <= cap <= 6:
-        raise LoopError("Use a bounded daily budget (2–6).")
+    if type(cap) is not int or not 2 <= cap <= MAX_GLOBAL_CALLS:
+        raise LoopError("Use a bounded daily budget (2–12).")
     root = private_dir(root, create=True)
     with lock(root):
         if os.path.lexists(root / STOP) or os.path.lexists(root / REGISTRY):
@@ -190,6 +191,65 @@ def register(root, path, get_answer=None, interactive=None):
         inspect(root,r)
         atomic_json(root / REGISTRY,r)
     return {"status":"REGISTERED","model_calls_started":0}
+
+
+def approve_batch(root, path, new_cap, hours=8, get_answer=None, interactive=None):
+    """One explicit local approval for a disabled batch and global cap.
+    
+    This never starts a call itself. The dispatcher alone executes the newly
+    pinned, armed batch on a future tick. Every prior ledger is preserved.
+    """
+    if interactive is None:
+        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive or type(hours) is not int or not 1 <= hours <= 48:
+        raise LoopError("Approval requires local terminal and bounded expiry.")
+    if type(new_cap) is not int or not 2 <= new_cap <= MAX_GLOBAL_CALLS:
+        raise LoopError("Invalid global cap.")
+    root=private_dir(root)
+    with lock(root):
+        old,r=registry(root)
+        if os.path.lexists(root/STOP) or len(r["queues"]) >= MAX_QUEUES:
+            raise LoopError("Controller stopped or registry full.")
+        _,records,ids=inspect(root,r)
+        q,raw,data,history,arm_raw=queue_facts(root,path)
+        if (data["enabled"] or history or arm_raw is not None or
+                os.path.lexists(q/STOP) or os.path.lexists(q/MANAGED) or
+                not 1 <= len(data["jobs"]) <= 3 or
+                any(j["approved"] for j in data["jobs"]) or
+                any(x["path"] == str(q) for x in r["queues"]) or
+                {j["id"] for j in data["jobs"]} & ids):
+            raise LoopError("Only a new, disabled, unique batch can be approved.")
+        check_snapshots(data)
+        day=now()[:10]
+        previous=reserved(records,day)
+        planned=sum(job_max_calls(j) for j in data["jobs"])
+        if planned>6 or previous+planned>new_cap:
+            raise LoopError("Requested batch exceeds today's total reservations.")
+        code="APPROVE "+digest(old+raw+encoded({"queue":str(q),"cap":new_cap,"hours":hours,"day":day}))[:12]
+        print(json.dumps({"mode":"local approved plans or private candidate staging only; no project writes, execution or paid overage",
+                          "previous_global_cap":r["daily_call_budget"],"new_global_cap":new_cap,
+                          "prior_calls_reserved_today":previous,"max_new_calls":planned,"expires_in_hours":hours,
+                          "project":data["project"],"jobs":data["jobs"]},indent=2))
+        if (get_answer or input)(f"Type {code} to authorize this specific batch and cap, or Enter to cancel: ")!=code:
+            return {"status":"CANCELLED","model_calls_started":0}
+        if (os.path.lexists(root/STOP) or os.path.lexists(q/STOP) or now()[:10]!=day or
+                safe_read(root/REGISTRY,MAX_REGISTRY)!=old or safe_read(q/MANIFEST,MAX_MANIFEST)!=raw or
+                used_jobs(q) or os.path.lexists(q/ARM) or os.path.lexists(q/MANAGED)):
+            raise LoopError("Scope changed during approval.")
+        inspect(root,r);check_snapshots(data)
+        exact_arm="ARM "+digest(raw+str(hours).encode())[:12]
+        result=arm(q,hours,get_answer=lambda _:exact_arm,interactive=True)
+        if result["status"]!="ARMED":
+            raise LoopError("Batch not armed.")
+        if os.path.lexists(root/STOP) or now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old:
+            raise LoopError("Controller changed; armed batch not registered.")
+        e,_,_=entry(root,q,"active")
+        exclusive_json(q/MANAGED,{"controller":str(root),"manifest_sha256":e["manifest_sha256"]})
+        r["daily_call_budget"]=new_cap;r["queues"].append(e)
+        inspect(root,r)
+        atomic_json(root/REGISTRY,r)
+        return {"status":"REGISTERED","model_calls_started":0,"max_new_calls":planned,
+                "daily_call_budget":new_cap,"prior_calls_reserved_today":previous}
 
 
 def reserved(records, day):
@@ -270,6 +330,10 @@ def main(argv=None):
     init.add_argument("--history",type=Path,action="append",default=[])
     reg=sub.add_parser("register")
     reg.add_argument("--queue-dir",required=True,type=Path)
+    approve=sub.add_parser("approve-batch")
+    approve.add_argument("--queue-dir",required=True,type=Path)
+    approve.add_argument("--daily-call-budget",required=True,type=int)
+    approve.add_argument("--hours",type=int,default=8)
     sub.add_parser("tick"); sub.add_parser("stop")
     preview=sub.add_parser("plist-preview");preview.add_argument("--interval",type=int,default=300)
     args=p.parse_args(argv)
@@ -279,6 +343,8 @@ def main(argv=None):
             result=initialize(root,args.daily_call_budget,args.history)
         elif args.cmd=="register":
             result=register(root,args.queue_dir)
+        elif args.cmd=="approve-batch":
+            result=approve_batch(root,args.queue_dir,args.daily_call_budget,args.hours)
         elif args.cmd=="tick":
             result=tick(root)
         elif args.cmd=="stop":
