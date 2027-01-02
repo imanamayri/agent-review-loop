@@ -115,10 +115,20 @@ class ControllerTest(unittest.TestCase):
         initialize(self.root,4)
         r=plistlib.loads(launch_plist(self.root,sys.executable,Path(__file__).parent.parent/"controller.py",300,"/usr/bin:/bin"))
         self.assertTrue(r["RunAtLoad"])
-        self.assertEqual(r["ProgramArguments"][2:],[ "--controller-dir",str(self.root),"tick"])
+        self.assertEqual(r["ProgramArguments"][2:],[ "--controller-dir",str(self.root.resolve()),"tick"])
+        self.assertEqual(r["WorkingDirectory"],str(self.root.resolve()))
         self.assertEqual(r["StartInterval"],300)
         self.assertNotIn("KeepAlive",r)
         self.assertTrue(r["Label"].startswith("org.duoloop.controller."))
+
+    def test_plist_canonicalizes_symlink_parent(self):
+        initialize(self.root,4)
+        alias=self.base/"alias"
+        alias.symlink_to(self.base,target_is_directory=True)
+        alias_root=alias/self.root.name
+        r=plistlib.loads(launch_plist(alias_root,sys.executable,Path(__file__).parent.parent/"controller.py",300,"/usr/bin:/bin"))
+        self.assertEqual(r["ProgramArguments"][2:],[ "--controller-dir",str(self.root.resolve()),"tick"])
+        self.assertEqual(r["WorkingDirectory"],str(self.root.resolve()))
 
     def test_stop_between_calls_prevents_second_model(self):
         q=self.queue("q1");initialize(self.root,4);self.add(q)
