@@ -25,7 +25,7 @@ HEARTBEAT = "CONTROLLER_STATUS.json"
 MAX_REGISTRY = 128000
 MAX_QUEUES = 100
 MAX_GLOBAL_CALLS = 48
-TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "BLOCKED", "FAILED", "INTERRUPTED"}
+TERMINAL = {"REVIEWED", "CANDIDATE_STAGED", "ROUND_LIMIT", "NEEDS_CLARIFICATION", "BLOCKED", "FAILED", "INTERRUPTED"}
 OK = {"REVIEWED", "CANDIDATE_STAGED"}
 ACTIVE = {"active", "active_independent"}
 
@@ -101,24 +101,27 @@ def check_independent(data):
 
 
 def normal_rejection(q, job, record):
-    """A completed, valid REVISE-only result is not a security exception."""
+    """A valid terminal quality rejection or owner question is parked."""
     state=private_dir(q/STATE)
     result=decode(safe_read(state/(job["id"]+".result.json"),MAX_LEDGER_BYTES))
     rounds=job.get("rounds",1)
-    if (not isinstance(result,dict) or record.get("status")!="ROUND_LIMIT" or record.get("phase")!="finished"
-            or record.get("reservation")!=2*rounds or record.get("model_calls_started")!=2*rounds
-            or result.get("status")!="ROUND_LIMIT" or result.get("job_id")!=job["id"]
-            or result.get("models_called")!=2*rounds or result.get("project_changes") is not False
+    status=record.get("status")
+    calls=record.get("model_calls_started")
+    if (not isinstance(result,dict) or status not in {"ROUND_LIMIT","NEEDS_CLARIFICATION"} or record.get("phase")!="finished"
+            or record.get("reservation")!=2*rounds or type(calls) is not int or calls not in range(2,2*rounds+1,2)
+            or (status=="ROUND_LIMIT" and calls!=2*rounds)
+            or result.get("status")!=status or result.get("job_id")!=job["id"]
+            or result.get("models_called")!=calls or result.get("project_changes") is not False
             or result.get("read_only_review") is not True
             or result.get("human_approval_required") is not True
             or os.path.lexists(state/(job["id"]+".candidate"))
-            or not isinstance(result.get("history"),list) or len(result["history"])!=rounds):
+            or not isinstance(result.get("history"),list) or len(result["history"])!=calls//2):
         raise LoopError("Unverified rejection; stop and inspect.")
     reviewer="claude" if job["planner"]=="codex" else "codex"
     for i, review in enumerate(result["history"],1):
         if (not isinstance(review,dict) or set(review)!={"round","planner","reviewer","verdict","findings"}
                 or review["round"]!=i or review["planner"]!=job["planner"] or review["reviewer"]!=reviewer
-                or review["verdict"]!="REVISE"):
+                or review["verdict"]!=("CLARIFY" if status=="NEEDS_CLARIFICATION" and i==len(result["history"]) else "REVISE")):
             raise LoopError("Unverified review result.")
         checked_json(json.dumps({"verdict":review["verdict"],"findings":review["findings"]}),REVIEW_SCHEMA)
         if any(SENSITIVE_TEXT.search(f) for f in review["findings"]):
@@ -442,15 +445,133 @@ def recover_independent(root, path, hours=8, get_answer=None, interactive=None):
                 "pending_jobs":len(pending)}
 
 
+def retire_and_approve(root, stopped_path, new_path, new_cap, hours=8,
+                       get_answer=None, interactive=None):
+    """Retire an inspected blocked batch unchanged and approve a new one.
+
+    Nothing from the blocked proposal is executed. All unstarted tasks
+    transferred to the new batch must retain their exact source snapshot and
+    task definition under fresh IDs. Old STOP and every old reservation stay.
+    """
+    if interactive is None:
+        interactive=sys.stdin.isatty() and sys.stdout.isatty()
+    if not interactive or type(hours) is not int or not 1<=hours<=48 or type(new_cap) is not int or not 2<=new_cap<=MAX_GLOBAL_CALLS:
+        raise LoopError("Explicit local bounded approval required.")
+    root=private_dir(root)
+    stopped=private_dir(stopped_path)
+    with lock(root):
+        old,r=registry(root)
+        if safe_read(root/STOP,4096)!=b"" or safe_read(stopped/STOP,4096)!=b"" or len(r["queues"])>=MAX_QUEUES:
+            raise LoopError("Expected private stop records are missing.")
+        facts,records,ids=inspect(root,r)
+        found=[f for f in facts if f[1]==stopped]
+        if len(found)!=1 or any(f[0]["mode"] in ACTIVE and f[1]!=stopped and set(f[3])!={j["id"] for j in f[2]["jobs"]} for f in facts):
+            raise LoopError("Cannot retire while other work is pending.")
+        e,_,old_data,h,ar=found[0]
+        if e["mode"] not in ACTIVE:
+            raise LoopError("Not an active stopped batch.")
+        blocked=[j for j in old_data["jobs"] if h.get(j["id"],{}).get("status")=="BLOCKED"]
+        pending=[j for j in old_data["jobs"] if j["id"] not in h]
+        if len(blocked)!=1 or any(v["status"] not in OK|{"ROUND_LIMIT","NEEDS_CLARIFICATION","BLOCKED"} for v in h.values()):
+            raise LoopError("Unexpected stopped history; manual inspection required.")
+        failed=blocked[0]
+        heartbeat_raw=safe_read(stopped/"SCHEDULER_STATUS.json",32000)
+        heartbeat=decode(heartbeat_raw)
+        if not isinstance(heartbeat,dict) or heartbeat.get("status")!="BLOCKED" or heartbeat.get("job_id")!=failed["id"] or heartbeat.get("project_changes") is not False:
+            raise LoopError("Cannot verify blocked outcome.")
+        for j in old_data["jobs"]:
+            if h.get(j["id"],{}).get("status") in {"ROUND_LIMIT","NEEDS_CLARIFICATION"}:
+                normal_rejection(stopped,j,h[j["id"]])
+        state=private_dir(stopped/STATE)
+        result_raw=safe_read(state/(failed["id"]+".result.json"),MAX_LEDGER_BYTES)
+        result=decode(result_raw)
+        if (not isinstance(result,dict) or result.get("status")!="BLOCKED" or result.get("job_id")!=failed["id"]
+                or result.get("project_changes") is not False or not isinstance(result.get("history"),list)
+                or not result["history"] or not isinstance(result["history"][-1],dict) or result["history"][-1].get("verdict")!="BLOCKED"
+                or os.path.lexists(state/(failed["id"]+".candidate"))):
+            raise LoopError("Blocked result is not verified.")
+        findings=result["history"][-1].get("findings")
+        checked_json(json.dumps({"verdict":"BLOCKED","findings":findings}),REVIEW_SCHEMA)
+        if any(SENSITIVE_TEXT.search(f) for f in findings):
+            raise LoopError("Potential secret in blocked findings; inspect separately.")
+        q,raw,data,history,arm_raw=queue_facts(root,new_path)
+        if (data["enabled"] or history or arm_raw is not None or os.path.lexists(q/STOP) or os.path.lexists(q/MANAGED)
+                or not 1<=len(data["jobs"])<=MAX_SCALED_BATCH or any(j["approved"] for j in data["jobs"])
+                or any(x["path"]==str(q) for x in r["queues"]) or {j["id"] for j in data["jobs"]}&ids
+                or data["project"]!=old_data["project"]):
+            raise LoopError("New independent batch must be disabled and unique in the same project.")
+        check_independent(data)
+        def identity(j):
+            return {k:v for k,v in j.items() if k not in {"id","approved"}}
+        if any(j["task"]==completed["task"] and j["context_sha256"]==completed["context_sha256"]
+               for j in data["jobs"] for completed in old_data["jobs"] if completed["id"] in h):
+            raise LoopError("Do not replay a previously started task unchanged.")
+        if any(sum(identity(j)==identity(p) for j in data["jobs"])!=1 for p in pending):
+            raise LoopError("Untouched jobs must transfer exactly once with unchanged snapshots.")
+        check_snapshots(old_data,{j["id"] for j in pending})
+        check_snapshots(data)
+        day=now()[:10]
+        previous=reserved(records,day)
+        planned=sum(job_max_calls(j) for j in data["jobs"])
+        if planned>SCALED_BATCH_CALLS or previous+planned>new_cap:
+            raise LoopError("New batch exceeds aggregate preserved reservations.")
+        details={"mode":"Retire old blocked batch; do not retry failed jobs or use their proposals; independent explicitly selected new jobs only",
+                 "failed_job":failed["id"],"findings":findings,"blocked_result_sha256":digest(result_raw),
+                 "old_queue":str(stopped),"new_queue":str(q),"prior_calls_reserved_today":previous,
+                 "new_global_cap":new_cap,"max_new_calls":planned,"expires_in_hours":hours,
+                 "utc_day":day,"project":data["project"],"jobs":data["jobs"],
+                 "owner_confirmation":"The blocked proposal remains rejected and any rights/safety concern unresolved; the stop was inspected and these other jobs are independent. Never authorize a bypass."}
+        code="RETIRE-APPROVE "+digest(old+raw+heartbeat_raw+encoded(details))[:12]
+        print(json.dumps(details,indent=2))
+        if (get_answer or input)(f"Type {code} to retire and approve only these new jobs, or Enter to cancel: ")!=code:
+            return {"status":"CANCELLED","model_calls_started":0}
+        if (now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old or safe_read(stopped/STOP,4096)!=b""
+                or safe_read(root/STOP,4096)!=b"" or safe_read(q/MANIFEST,MAX_MANIFEST)!=raw
+                or safe_read(stopped/"SCHEDULER_STATUS.json",32000)!=heartbeat_raw
+                or safe_read(state/(failed["id"]+".result.json"),MAX_LEDGER_BYTES)!=result_raw
+                or used_jobs(q) or os.path.lexists(q/ARM) or os.path.lexists(q/STOP) or os.path.lexists(q/MANAGED)):
+            raise LoopError("Scope changed during approval.")
+        inspect(root,r);check_snapshots(data)
+        archive=root/("retirement-"+code.split()[1])
+        archive.mkdir(mode=0o700)
+        exclusive_json(archive/"reviewed-retirement.json",details)
+        exclusive_bytes(archive/"previous-registry.json",old)
+        exact_arm="ARM "+digest(raw+str(hours).encode())[:12]
+        if arm(q,hours,get_answer=lambda _:exact_arm,interactive=True,scaled=True)["status"]!="ARMED":
+            raise LoopError("New batch not armed.")
+        if now()[:10]!=day or safe_read(root/REGISTRY,MAX_REGISTRY)!=old:
+            raise LoopError("Controller changed during arming.")
+        new_entry,_,_=entry(root,q,"active_independent")
+        exclusive_json(q/MANAGED,{"controller":str(root),"manifest_sha256":new_entry["manifest_sha256"],"mode":"active_independent"})
+        e["mode"]="history"
+        r["queues"].append(new_entry)
+        r["daily_call_budget"]=new_cap
+        inspect(root,r)
+        atomic_json(root/REGISTRY,r)
+        inspect(root,r)
+        # Original failed queue and its STOP are untouched. Root STOP is
+        # retained as evidence and removed from the active name only last.
+        os.rename(root/STOP,archive/STOP)
+        return {"status":"RETIRED_AND_REGISTERED","model_calls_started":0,"max_new_calls":planned,
+                "prior_calls_reserved_today":previous,"daily_call_budget":new_cap,"jobs":len(data["jobs"])}
+
+
 def reserved(records, day):
     return sum(v["reservation"] for v in records.values() if v["day"]==day)
 
 
 def tick(root, runner=None):
     root=private_dir(root)
-    def report(status, **extra):
+    def report(status, *, question=None, **extra):
         value={"status":status,"checked_at":now(),"project_changes":False,**extra}
         atomic_json(root/HEARTBEAT,value)
+        from controller_mirror import CONFIG as MIRROR_CONFIG, record, mirror
+        try:
+            record(root,value,question)
+            if os.path.lexists(root/MIRROR_CONFIG):
+                mirror(root)
+        except (LoopError,OSError,ValueError,TypeError,KeyError):
+            print("Controller alert projection failed; private ledger remains authoritative.",file=sys.stderr)
         return value
     try:
         with lock(root):
@@ -494,13 +615,17 @@ def tick(root, runner=None):
                 e["history_sha256"]=history_sha(after)
                 atomic_json(root/REGISTRY,r)
                 _,records,_=inspect(root,r)
-                if value["status"]=="ROUND_LIMIT" and e["mode"]=="active_independent":
+                if value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION"} and e["mode"]=="active_independent":
                     if os.path.lexists(root/STOP) or os.path.lexists(q/STOP):
                         raise LoopError("Stop requested during rejection.")
                     check_rejections(e,q,data,after)
                 elif value["status"] not in OK | {"WAIT_DAILY_BUDGET","EXPIRED","BATCH_COMPLETE"}:
                     stop(root)
-                return report(value["status"],job_id=j["id"],reserved_today=reserved(records,day),
+                question=None
+                if value["status"]=="NEEDS_CLARIFICATION":
+                    private_result=decode(safe_read(q/STATE/(j["id"]+".result.json"),MAX_LEDGER_BYTES))
+                    question=private_result["history"][-1]["findings"][0]
+                return report(value["status"],question=question,job_id=j["id"],reserved_today=reserved(records,day),
                               daily_call_budget=r["daily_call_budget"])
             return report("IDLE",reserved_today=total,daily_call_budget=r["daily_call_budget"])
     except BlockingIOError:
@@ -536,6 +661,11 @@ def main(argv=None):
     recover=sub.add_parser("recover-independent")
     recover.add_argument("--queue-dir",required=True,type=Path)
     recover.add_argument("--hours",type=int,default=8)
+    retire=sub.add_parser("retire-and-approve")
+    retire.add_argument("--stopped-queue",required=True,type=Path)
+    retire.add_argument("--queue-dir",required=True,type=Path)
+    retire.add_argument("--daily-call-budget",required=True,type=int)
+    retire.add_argument("--hours",type=int,default=8)
     sub.add_parser("tick"); sub.add_parser("stop")
     preview=sub.add_parser("plist-preview");preview.add_argument("--interval",type=int,default=300)
     args=p.parse_args(argv)
@@ -549,6 +679,8 @@ def main(argv=None):
             result=approve_batch(root,args.queue_dir,args.daily_call_budget,args.hours,independent=args.independent)
         elif args.cmd=="recover-independent":
             result=recover_independent(root,args.queue_dir,args.hours)
+        elif args.cmd=="retire-and-approve":
+            result=retire_and_approve(root,args.stopped_queue,args.queue_dir,args.daily_call_budget,args.hours)
         elif args.cmd=="tick":
             result=tick(root)
         elif args.cmd=="stop":

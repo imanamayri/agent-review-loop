@@ -103,6 +103,6 @@ def run_structured_patch(task, context, rounds, runner, planner="claude"):
         if review["verdict"] != "REVISE":
             break
     last=history[-1]["verdict"]
-    status="REVIEWED" if last=="APPROVED" else ("BLOCKED" if last=="BLOCKED" else "ROUND_LIMIT")
+    status={"APPROVED":"REVIEWED","REVISE":"ROUND_LIMIT","CLARIFY":"NEEDS_CLARIFICATION","BLOCKED":"BLOCKED"}[last]
     return {"status":status,"proposal":patch,"history":history,"models_called":2*len(history),
             "project_changes":False,"human_approval_required":True,"structured_patch":True}

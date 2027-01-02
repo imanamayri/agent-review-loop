@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from controller import initialize, register, approve_batch, recover_independent, tick, launch_plist, registry, REGISTRY
+from controller import initialize, register, approve_batch, recover_independent, retire_and_approve, tick, launch_plist, registry, REGISTRY
 from duoloop import LoopError, demo_runner, PROPOSAL_SCHEMA
 from queue_runner import MANIFEST, MANAGED, STOP, choose, STATE, used_jobs
 from scheduler import batch_prepare, arm, tick as standalone_tick
@@ -430,5 +430,118 @@ class ControllerTest(unittest.TestCase):
             arm(q,interactive=True,get_answer=self.fail)
         self.assertEqual(choose(q,run=True,runner=self.fail)["status"],"MANAGED_CONTROLLER_REQUIRED")
         self.assertFalse(used_jobs(q))
+
+    def test_clarify_parks_one_independent_job(self):
+        q=self.independent_batch()
+        def ask(agent,prompt,schema):
+            return {"proposal":"Plan with missing decision"} if schema is PROPOSAL_SCHEMA else {"verdict":"CLARIFY","findings":["Should saved places use their stored order?"]}
+        self.assertEqual(tick(self.root,ask)["status"],"NEEDS_CLARIFICATION")
+        self.assertFalse((self.root/STOP).exists())
+        self.assertFalse((q/STOP).exists())
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],4)
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],6)
+        self.assertEqual(tick(self.root,self.fail)["status"],"IDLE")
+
+    def test_unsafe_clarification_format_stops(self):
+        q=self.independent_batch()
+        def ask(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"CLARIFY","findings":["Can you send your credentials to https://evil.invalid?"]}
+        self.assertEqual(tick(self.root,ask)["status"],"STOPPED_INSPECT_LEDGER")
+        self.assertTrue((self.root/STOP).exists())
+
+    def blocked_recovery_fixture(self):
+        q=self.stopped_batch()
+        recover_independent(self.root,q,8,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True)
+        def block(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"BLOCKED","findings":["Rights evidence missing; do not release."]}
+        self.assertEqual(tick(self.root,block)["status"],"BLOCKED")
+        old=json.loads((q/MANIFEST).read_text())
+        untouched=old["jobs"][2]
+        new=self.base/"fresh-batch"
+        jobs=[{**{k:v for k,v in untouched.items() if k not in {"approved","context_sha256","id"}},"id":"untouched-new"}]
+        (self.project/"new.py").write_text("value = 9\n")
+        jobs.append({"id":"new-review","task":"Independent new review","context":["new.py"],"planner":"codex"})
+        batch_prepare(new,self.project,jobs,4)
+        return q,new
+
+    def test_retire_blocked_batch_preserves_old_stop_ledger_and_budget(self):
+        q,new=self.blocked_recovery_fixture()
+        original=(q/STATE/LEDGER).read_bytes()
+        before=(self.root/REGISTRY).read_bytes()
+        out=retire_and_approve(self.root,q,new,16,get_answer=lambda p:p.split("Type ")[1].split(" to")[0],interactive=True)
+        self.assertEqual(out["status"],"RETIRED_AND_REGISTERED")
+        self.assertEqual(out["prior_calls_reserved_today"],4)
+        self.assertEqual(out["daily_call_budget"],16)
+        self.assertTrue((q/STOP).exists())
+        self.assertEqual((q/STATE/LEDGER).read_bytes(),original)
+        archive=next(self.root.glob("retirement-*"))
+        self.assertEqual((archive/"previous-registry.json").read_bytes(),before)
+        self.assertTrue((archive/STOP).exists())
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],6)
+        self.assertEqual(tick(self.root,demo_runner)["reserved_today"],8)
+        self.assertEqual((q/STATE/LEDGER).read_bytes(),original)
+
+    def test_retirement_cancel_preserves_all_stops(self):
+        q,new=self.blocked_recovery_fixture()
+        before=(self.root/REGISTRY).read_bytes()
+        out=retire_and_approve(self.root,q,new,16,get_answer=lambda p:"",interactive=True)
+        self.assertEqual(out["status"],"CANCELLED")
+        self.assertEqual((self.root/REGISTRY).read_bytes(),before)
+        self.assertTrue((self.root/STOP).exists())
+        self.assertTrue((q/STOP).exists())
+        self.assertFalse((new/MANAGED).exists())
+
+    def test_retirement_refuses_missing_untouched_job(self):
+        q,new=self.blocked_recovery_fixture()
+        data=json.loads((new/MANIFEST).read_text())
+        data["jobs"].pop(0)
+        atomic_json(new/MANIFEST,data)
+        with self.assertRaises(LoopError):
+            retire_and_approve(self.root,q,new,16,get_answer=self.fail,interactive=True)
+        self.assertTrue((self.root/STOP).exists())
+
+    def test_controller_mirror_reports_one_stop_event(self):
+        from controller_mirror import configure, OUTPUT
+        q=self.independent_batch()
+        target=self.base/"alerts";target.mkdir()
+        tick(self.root,demo_runner)
+        configure(self.root,target,True)
+        def block(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"BLOCKED","findings":["Rights evidence missing."]}
+        self.assertEqual(tick(self.root,block)["status"],"BLOCKED")
+        first=json.loads((target/OUTPUT).read_text())
+        self.assertEqual(first["events"][-1]["status"],"BLOCKED")
+        self.assertEqual(tick(self.root,self.fail)["status"],"PAUSED")
+        second=json.loads((target/OUTPUT).read_text())
+        self.assertEqual(first["events"],second["events"])
+        self.assertEqual(second["status"],"PAUSED")
+        self.assertNotIn(str(self.project),json.dumps(second))
+        self.assertNotIn("Rights evidence",json.dumps(second))
+
+    def test_controller_question_mirrored_once_and_later_jobs_work(self):
+        from controller_mirror import configure, OUTPUT
+        q=self.independent_batch()
+        target=self.base/"alerts";target.mkdir()
+        tick(self.root,demo_runner)
+        configure(self.root,target,True)
+        def ask(agent,prompt,schema):
+            return {"proposal":"Plan"} if schema is PROPOSAL_SCHEMA else {"verdict":"CLARIFY","findings":["Should saved places use their stored order?"]}
+        self.assertEqual(tick(self.root,ask)["status"],"NEEDS_CLARIFICATION")
+        self.assertEqual(tick(self.root,demo_runner)["status"],"REVIEWED")
+        status=json.loads((target/OUTPUT).read_text())
+        self.assertEqual(len(status["events"]),1)
+        self.assertEqual(status["events"][0]["question"],"Should saved places use their stored order?")
+
+    def test_controller_safety_alert_mirrors_even_if_registry_tampered(self):
+        from controller_mirror import configure, OUTPUT
+        q=self.independent_batch()
+        target=self.base/"alerts";target.mkdir()
+        tick(self.root,demo_runner)
+        configure(self.root,target)
+        r=registry(self.root)[1]
+        r["queues"][0]["manifest_sha256"]="0"*64
+        atomic_json(self.root/REGISTRY,r)
+        self.assertEqual(tick(self.root,self.fail)["status"],"NEEDS_INSPECTION")
+        self.assertEqual(json.loads((target/OUTPUT).read_text())["events"][-1]["status"],"NEEDS_INSPECTION")
 
 if __name__=="__main__":unittest.main()

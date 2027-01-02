@@ -135,3 +135,35 @@ bounded patch: one revision with an independent reviewer, maximum four
 reserved calls. No infinite retries, generated commands or self-updates.
 The owner should choose the cap against their actual provider allowances;
 the cap is neither provider usage information nor permission for paid overage.
+
+## Owner questions, alert events, and retirement
+
+The review schema separates harmless missing context or a product decision
+(`CLARIFY`, exactly one short non-sensitive question) from a genuine rights,
+privacy, safety or permission barrier (`BLOCKED`). A completed clarification
+is parked as `NEEDS_CLARIFICATION` in an independent batch, keeping its prior
+reservation. The remaining independently approved jobs continue. A normal
+revision can use its explicit second round; a blocked proposal is never
+applied. There is no automatic new model call for an answered question yet.
+
+Configure a dedicated, local user-owned status folder with
+`python3 controller_mirror.py --controller-dir <controller> configure --destination <folder> --include-questions`.
+The optional question flag projects only validated short owner questions, not
+raw findings, task text, project paths, source, or credentials. The read-only
+projection contains controller status and the latest 100 deduplicated event
+IDs. Repeated PAUSED ticks from the same STOP share an event; ordinary job
+questions have stable job-specific keys. The service never ingests data from
+this folder. The remote notification consumer must independently verify its
+private destination and deduplicate alerts.
+
+After actual human inspection of a blocked result, an explicitly authorized
+`retire-and-approve` may retire that old batch without deleting the old STOP,
+ledger, result, candidate or reserved calls. Every previously untouched
+task must be explicitly transferred exactly once, with its source snapshot
+unchanged and a fresh ID. No identical previously started task may be replayed.
+A new independent batch and its proposed aggregate cap are shown in one
+exact approval. The old queue stays stopped and history-only; root STOP is
+archived only after the new registry is fully verified. This is not a way
+to override a rights or security rejection. The owner must confirm unrelated
+new jobs are safe to start. If the operation is interrupted, inspect without
+retrying or deleting history.

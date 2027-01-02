@@ -192,7 +192,7 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
                 or arm_data["max_calls"] != sum(job_max_calls(j) for j in data["jobs"]) or arm_data["max_calls"] > (SCALED_BATCH_CALLS if independent else LEGACY_BATCH_CALLS)):
             raise LoopError("Invalid armed batch.")
         history = used_jobs(root)
-        if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT"}) for v in history.values()):
+        if any(v.get("status") in ({"FAILED","INTERRUPTED","BLOCKED"} if independent else {"FAILED","INTERRUPTED","BLOCKED","ROUND_LIMIT","NEEDS_CLARIFICATION"}) for v in history.values()):
             stop(root)
             return result("NEEDS_INSPECTION")
         if any(v.get("status") == "RUNNING" for v in history.values()):
@@ -218,7 +218,7 @@ def tick(root, runner=None, *, controller_guard=None, independent=False):
                 raise LoopError("Schedule record changed.")
         guard()
         value = choose(root, run=True, runner=runner, outer_guard=guard, managed=controller_guard is not None)
-        if value["status"] == "BLOCKED" or (value["status"] == "ROUND_LIMIT" and not independent):
+        if value["status"] == "BLOCKED" or (value["status"] in {"ROUND_LIMIT","NEEDS_CLARIFICATION"} and not independent):
             stop(root)
         return value
     except (LoopError, OSError, ValueError, UnicodeError, KeyError, TypeError):
